@@ -82,6 +82,28 @@ class AscendRejectionSampler310(AscendRejectionSampler):
         fill_exponential_310p(q, sampling_metadata.generators, has_draft_mask)
 
         recovered_token_ids = torch.empty_like(draft_token_ids)
+        ascend_config = rejection_sampler_module.get_ascend_config()
+        rejection_sampler_config = ascend_config.rejection_sampler_config
+        embedded_features = rejection_sampler_module.RejectionSamplingFeatures(
+            reduce_sampling=bool(ascend_config.enable_reduce_sample) or enable_reduce_sampling,
+            block_verification=max_spec_len >= 3 and bool(rejection_sampler_config.enable_block_verify),
+            entropy_verification=bool(rejection_sampler_config.enable_entropy_verify),
+            selected_vocabulary=target_indices is not None,
+            draft_probabilities_present=draft_probs is not None,
+        )
+        if rejection_sampler_module._try_embedded_recovered_sampling(
+            cu_num_draft_tokens,
+            draft_token_ids,
+            draft_probs,
+            target_probs,
+            q,
+            max_spec_len,
+            recovered_token_ids,
+            embedded_features,
+            all_random=sampling_metadata.all_random,
+        ):
+            return recovered_token_ids
+
         if use_block_verify:
             sample_recovered_tokens_blockwise_pytorch(
                 recovered_token_ids,

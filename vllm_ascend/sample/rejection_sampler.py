@@ -2,6 +2,7 @@
 
 import logging
 from dataclasses import replace
+from typing import Any
 
 import torch
 from vllm.distributed.parallel_state import get_tp_group
@@ -30,8 +31,303 @@ from vllm_ascend.ops.triton.reject_sample import (
     rejection_random_sample_kernel,
     sample_recovered_tokens_kernel,
 )
+from vllm_ascend.sample.netops_support import (
+    EmbeddedNetOpsOperator,
+    OperatorActivationStatus,
+    RejectionSamplingFeatures,
+    TensorMetadata,
+    can_dispatch_operator,
+    supports_rejection_sampling_features,
+    tensor_metadata_matches,
+)
 from vllm_ascend.sample.penalties import apply_all_penalties
 from vllm_ascend.sample.sampler import apply_top_k_top_p
+from vllm_ascend.utils import get_ascend_device_type
+
+# Embedded NetOps operators remain packaged-but-inactive until every validation
+# gate has evidence. Keeping the status per operator makes later activation and
+# rollback independent, without adding a production environment variable.
+_EMBEDDED_NETOPS_ACTIVATION = {
+    operator: OperatorActivationStatus()
+    for operator in (
+        EmbeddedNetOpsOperator.EXPAND,
+        EmbeddedNetOpsOperator.REJECTION_GREEDY,
+        EmbeddedNetOpsOperator.REJECTION_RANDOM,
+        EmbeddedNetOpsOperator.SAMPLE_RECOVERED_TOKEN,
+    )
+}
+
+_INT32_MAX = 2**31 - 1
+_INT32_MIN = -(2**31)
+
+
+def _ready_embedded_operator(operator: EmbeddedNetOpsOperator) -> Any | None:
+    """Return a validated embedded op without querying device-side state."""
+
+    activation = _EMBEDDED_NETOPS_ACTIVATION[operator]
+    # Check this first so the default-disabled path does not even initialize
+    # build/platform discovery or probe the Torch namespace.
+    if not activation.ready:
+        return None
+
+    namespace = getattr(torch.ops, "_C_ascend", None)
+    if namespace is None or not can_dispatch_operator(
+        namespace,
+        operator,
+        get_ascend_device_type(),
+        activation,
+    ):
+        return None
+    return getattr(namespace, operator.value)
+
+
+def _matches_tensor_metadata(
+    tensor: torch.Tensor,
+    *,
+    ranks: set[int],
+    dtypes: set[str],
+) -> bool:
+    return tensor_metadata_matches(
+        TensorMetadata.from_tensor(tensor),
+        ranks=ranks,
+        dtypes=dtypes,
+    )
+
+
+def _tensors_share_device(*tensors: torch.Tensor) -> bool:
+    device = tensors[0].device
+    return all(tensor.device == device for tensor in tensors[1:])
+
+
+def _select_embedded_expand_operator(
+    x: torch.Tensor,
+    cu_num_tokens: torch.Tensor,
+    out: torch.Tensor,
+    replace_from: int,
+    replace_to: int,
+) -> Any | None:
+    operator = _ready_embedded_operator(EmbeddedNetOpsOperator.EXPAND)
+    if operator is None:
+        return None
+
+    x_shape = tuple(x.shape)
+    cu_shape = tuple(cu_num_tokens.shape)
+    out_shape = tuple(out.shape)
+    supported = (
+        _matches_tensor_metadata(x, ranks={1}, dtypes={"int32", "float32"})
+        and _matches_tensor_metadata(cu_num_tokens, ranks={1}, dtypes={"int32"})
+        and _matches_tensor_metadata(out, ranks={1}, dtypes={"int32", "float32"})
+        and _tensors_share_device(x, cu_num_tokens, out)
+        and str(x.dtype) == str(out.dtype)
+        and x_shape[0] == cu_shape[0]
+        and x_shape[0] > 0
+        and 0 < out_shape[0] <= _INT32_MAX
+        and _INT32_MIN <= replace_from <= _INT32_MAX
+        and _INT32_MIN <= replace_to <= _INT32_MAX
+    )
+    return operator if supported else None
+
+
+def _select_embedded_greedy_operator(
+    cu_num_draft_tokens: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    target_argmax: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    is_greedy: torch.Tensor | None,
+    max_spec_len: int,
+    out: torch.Tensor,
+    features: RejectionSamplingFeatures,
+) -> Any | None:
+    operator_kind = EmbeddedNetOpsOperator.REJECTION_GREEDY
+    if not supports_rejection_sampling_features(operator_kind, features):
+        return None
+    operator = _ready_embedded_operator(operator_kind)
+    if operator is None:
+        return None
+
+    batch_size = tuple(cu_num_draft_tokens.shape)[0]
+    num_tokens = tuple(draft_token_ids.shape)[0]
+    bonus_shape = tuple(bonus_token_ids.shape)
+    out_shape = tuple(out.shape)
+    tensors = [
+        cu_num_draft_tokens,
+        draft_token_ids,
+        target_argmax,
+        bonus_token_ids,
+        out,
+    ]
+    supported = (
+        _matches_tensor_metadata(cu_num_draft_tokens, ranks={1}, dtypes={"int32"})
+        and _matches_tensor_metadata(draft_token_ids, ranks={1}, dtypes={"int32"})
+        and _matches_tensor_metadata(target_argmax, ranks={1}, dtypes={"int64"})
+        and _matches_tensor_metadata(bonus_token_ids, ranks={1, 2}, dtypes={"int32"})
+        and _matches_tensor_metadata(out, ranks={2}, dtypes={"int32"})
+        and batch_size > 0
+        and batch_size <= _INT32_MAX
+        and num_tokens == tuple(target_argmax.shape)[0]
+        and num_tokens <= _INT32_MAX
+        and bonus_shape[0] == batch_size
+        and (len(bonus_shape) == 1 or bonus_shape[1] == 1)
+        and 0 <= max_spec_len <= _INT32_MAX - 8
+        and out_shape == (batch_size, max_spec_len + 1)
+    )
+    if is_greedy is not None:
+        tensors.append(is_greedy)
+        supported = supported and (
+            _matches_tensor_metadata(is_greedy, ranks={1}, dtypes={"bool"}) and tuple(is_greedy.shape) == (batch_size,)
+        )
+    return operator if supported and _tensors_share_device(*tensors) else None
+
+
+def _select_embedded_random_operator(
+    cu_num_draft_tokens: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    draft_probs: torch.Tensor | None,
+    target_probs: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    recovered_token_ids: torch.Tensor,
+    uniform_probs: torch.Tensor,
+    is_greedy: torch.Tensor,
+    out: torch.Tensor,
+    features: RejectionSamplingFeatures,
+    *,
+    all_random: bool,
+) -> Any | None:
+    operator_kind = EmbeddedNetOpsOperator.REJECTION_RANDOM
+    # The initial embedded random path is intentionally narrower than the
+    # greedy path. Mixed batches retain the established random implementation,
+    # which also preserves rows already written by greedy rejection.
+    if not all_random or draft_probs is None or not supports_rejection_sampling_features(operator_kind, features):
+        return None
+    operator = _ready_embedded_operator(operator_kind)
+    if operator is None:
+        return None
+
+    batch_size = tuple(cu_num_draft_tokens.shape)[0]
+    num_tokens = tuple(draft_token_ids.shape)[0]
+    target_shape = tuple(target_probs.shape)
+    bonus_shape = tuple(bonus_token_ids.shape)
+    tensors = (
+        cu_num_draft_tokens,
+        draft_token_ids,
+        draft_probs,
+        target_probs,
+        bonus_token_ids,
+        recovered_token_ids,
+        uniform_probs,
+        is_greedy,
+        out,
+    )
+    supported = (
+        _matches_tensor_metadata(cu_num_draft_tokens, ranks={1}, dtypes={"int32"})
+        and _matches_tensor_metadata(draft_token_ids, ranks={1}, dtypes={"int32"})
+        and _matches_tensor_metadata(draft_probs, ranks={2}, dtypes={"float32"})
+        and _matches_tensor_metadata(target_probs, ranks={2}, dtypes={"float32"})
+        and _matches_tensor_metadata(bonus_token_ids, ranks={1, 2}, dtypes={"int32"})
+        and _matches_tensor_metadata(recovered_token_ids, ranks={1}, dtypes={"int32"})
+        and _matches_tensor_metadata(uniform_probs, ranks={1}, dtypes={"float32"})
+        and _matches_tensor_metadata(is_greedy, ranks={1}, dtypes={"bool"})
+        and _matches_tensor_metadata(out, ranks={2}, dtypes={"int32"})
+        and batch_size > 0
+        and target_shape[0] == num_tokens
+        and target_shape[1] > 0
+        and tuple(draft_probs.shape) == target_shape
+        and tuple(recovered_token_ids.shape) == (num_tokens,)
+        and tuple(uniform_probs.shape) == (num_tokens,)
+        and bonus_shape[0] == batch_size
+        and (len(bonus_shape) == 1 or bonus_shape[1] == 1)
+        and tuple(is_greedy.shape) == (batch_size,)
+        and tuple(out.shape)[0] == batch_size
+        and tuple(out.shape)[1] > 0
+    )
+    return operator if supported and _tensors_share_device(*tensors) else None
+
+
+def _select_embedded_recovered_operator(
+    cu_num_draft_tokens: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    draft_probs: torch.Tensor | None,
+    target_probs: torch.Tensor,
+    q: torch.Tensor,
+    output_token_ids: torch.Tensor,
+    max_spec_len: int,
+    features: RejectionSamplingFeatures,
+    *,
+    all_random: bool,
+) -> Any | None:
+    operator_kind = EmbeddedNetOpsOperator.SAMPLE_RECOVERED_TOKEN
+    if not all_random or draft_probs is None or not supports_rejection_sampling_features(operator_kind, features):
+        return None
+    operator = _ready_embedded_operator(operator_kind)
+    if operator is None:
+        return None
+
+    batch_size = tuple(cu_num_draft_tokens.shape)[0]
+    num_tokens = tuple(draft_token_ids.shape)[0]
+    target_shape = tuple(target_probs.shape)
+    vocab_size = target_shape[1]
+    tensors = (
+        cu_num_draft_tokens,
+        draft_token_ids,
+        draft_probs,
+        target_probs,
+        q,
+        output_token_ids,
+    )
+    supported = (
+        _matches_tensor_metadata(cu_num_draft_tokens, ranks={1}, dtypes={"int32"})
+        and _matches_tensor_metadata(draft_token_ids, ranks={1}, dtypes={"int32"})
+        and _matches_tensor_metadata(draft_probs, ranks={2}, dtypes={"float32"})
+        and _matches_tensor_metadata(target_probs, ranks={2}, dtypes={"float32"})
+        and _matches_tensor_metadata(q, ranks={2}, dtypes={"float32"})
+        and _matches_tensor_metadata(output_token_ids, ranks={1}, dtypes={"int32"})
+        and batch_size > 0
+        and target_shape[0] == num_tokens
+        and vocab_size > 0
+        and tuple(draft_probs.shape) == target_shape
+        and tuple(q.shape) == (batch_size, vocab_size)
+        and tuple(output_token_ids.shape) == (num_tokens,)
+        and 0 < max_spec_len <= _INT32_MAX
+    )
+    return operator if supported and _tensors_share_device(*tensors) else None
+
+
+def _try_embedded_recovered_sampling(
+    cu_num_draft_tokens: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    draft_probs: torch.Tensor | None,
+    target_probs: torch.Tensor,
+    q: torch.Tensor,
+    max_spec_len: int,
+    output_token_ids: torch.Tensor,
+    features: RejectionSamplingFeatures,
+    *,
+    all_random: bool,
+) -> bool:
+    operator = _select_embedded_recovered_operator(
+        cu_num_draft_tokens,
+        draft_token_ids,
+        draft_probs,
+        target_probs,
+        q,
+        output_token_ids,
+        max_spec_len,
+        features,
+        all_random=all_random,
+    )
+    if operator is None:
+        return False
+    operator(
+        cu_num_draft_tokens,
+        draft_token_ids,
+        draft_probs,
+        target_probs,
+        q,
+        target_probs.shape[-1],
+        max_spec_len,
+        output_token_ids,
+    )
+    return True
 
 
 class AscendRejectionSampler(RejectionSampler):
@@ -477,11 +773,22 @@ def rejection_sample(
         "results will be incorrect."
     )
 
+    ascend_config = get_ascend_config()
+    rejection_sampler_config = ascend_config.rejection_sampler_config
+    reduce_sampling = bool(ascend_config.enable_reduce_sample)
+
     # Block verify requires enable_block_verify config and max_spec_len >= 3.
-    using_block_verify = max_spec_len >= 3 and bool(get_ascend_config().rejection_sampler_config.enable_block_verify)
-    using_entropy_verify = bool(get_ascend_config().rejection_sampler_config.enable_entropy_verify)
-    posterior_threshold = float(get_ascend_config().rejection_sampler_config.posterior_threshold)
-    posterior_alpha = float(get_ascend_config().rejection_sampler_config.posterior_alpha)
+    using_block_verify = max_spec_len >= 3 and bool(rejection_sampler_config.enable_block_verify)
+    using_entropy_verify = bool(rejection_sampler_config.enable_entropy_verify)
+    posterior_threshold = float(rejection_sampler_config.posterior_threshold)
+    posterior_alpha = float(rejection_sampler_config.posterior_alpha)
+    embedded_features = RejectionSamplingFeatures(
+        reduce_sampling=reduce_sampling,
+        block_verification=using_block_verify,
+        entropy_verification=using_entropy_verify,
+        selected_vocabulary=target_indices is not None,
+        draft_probabilities_present=draft_probs is not None,
+    )
     logger.debug_once(
         "[sample/rejection_sampler] Rejection sampling path: "
         "block_verify=%s, entropy_verify=%s, all_greedy=%s, all_random=%s, "
@@ -490,7 +797,7 @@ def rejection_sample(
         using_entropy_verify,
         sampling_metadata.all_greedy,
         sampling_metadata.all_random,
-        get_ascend_config().enable_reduce_sample,
+        reduce_sampling,
         HAS_TRITON,
     )
 
@@ -531,12 +838,32 @@ def rejection_sample(
 
     # For greedy sampling, we need to do allgather first to get global argmax
     if not sampling_metadata.all_random:
-        if get_ascend_config().enable_reduce_sample:
+        if reduce_sampling:
             target_argmax = greedy_sample(target_logits)
         else:
             target_argmax = target_logits.argmax(dim=-1).view(-1)
 
-        if HAS_TRITON:
+        embedded_greedy = _select_embedded_greedy_operator(
+            cu_num_draft_tokens,
+            draft_token_ids,
+            target_argmax,
+            bonus_token_ids,
+            is_greedy,
+            max_spec_len,
+            output_token_ids,
+            embedded_features,
+        )
+        if embedded_greedy is not None:
+            embedded_greedy(
+                cu_num_draft_tokens,
+                draft_token_ids,
+                target_argmax,
+                bonus_token_ids,
+                is_greedy,
+                max_spec_len,
+                output_token_ids,
+            )
+        elif HAS_TRITON:
             rejection_greedy_sample_with_triton(
                 output_token_ids,
                 num_draft_tokens,
@@ -720,7 +1047,7 @@ def rejection_sample(
             "[sample/rejection_sampler] Using fallback (non-reduce-sample) path in "
             "rejection_sample. This path should not be used in the new distributed flow. "
             "enable_reduce_sample=%s, has_target_indices=%s",
-            get_ascend_config().enable_reduce_sample,
+            reduce_sampling,
             target_indices is not None,
         )
         vocab_size = target_logits.shape[-1]
@@ -754,7 +1081,35 @@ def rejection_sample(
         )
 
         if not using_block_verify:
-            if HAS_TRITON:
+            embedded_random = _select_embedded_random_operator(
+                cu_num_draft_tokens,
+                draft_token_ids,
+                draft_probs,
+                target_probs,
+                bonus_token_ids,
+                recovered_token_ids,
+                uniform_probs,
+                is_greedy,
+                output_token_ids,
+                embedded_features,
+                all_random=sampling_metadata.all_random,
+            )
+            if embedded_random is not None:
+                aligned_len = ((max_spec_len + 1 + 7) // 8) * 8
+                embedded_random(
+                    cu_num_draft_tokens,
+                    draft_token_ids,
+                    draft_probs,
+                    target_probs,
+                    bonus_token_ids,
+                    recovered_token_ids,
+                    uniform_probs,
+                    is_greedy,
+                    aligned_len,
+                    vocab_size,
+                    output_token_ids,
+                )
+            elif HAS_TRITON:
                 rejection_random_sample_kernel[(grid,)](
                     output_token_ids,
                     cu_num_draft_tokens,
@@ -886,7 +1241,22 @@ def expand_batch_to_tokens(
     batch_size = x.shape[0]
     assert cu_num_tokens.shape[0] == batch_size
     expanded_x = x.new_empty(num_tokens)
-    if HAS_TRITON:
+    embedded_expand = _select_embedded_expand_operator(
+        x,
+        cu_num_tokens,
+        expanded_x,
+        replace_from,
+        replace_to,
+    )
+    if embedded_expand is not None:
+        embedded_expand(
+            x,
+            cu_num_tokens,
+            replace_from,
+            replace_to,
+            expanded_x,
+        )
+    elif HAS_TRITON:
         expand_triton(batch_size, expanded_x, x, cu_num_tokens, replace_from, replace_to, max_num_tokens=MAX_SPEC_LEN)
     else:
         expand_pytorch(
@@ -933,6 +1303,28 @@ def sample_recovered_tokens(
         q[i] = torch.where(has_draft_mask[i], temp_q, q[i])
 
     recovered_token_ids = torch.empty_like(draft_token_ids)
+    ascend_config = get_ascend_config()
+    rejection_sampler_config = ascend_config.rejection_sampler_config
+    embedded_features = RejectionSamplingFeatures(
+        reduce_sampling=bool(ascend_config.enable_reduce_sample) or enable_reduce_sampling,
+        block_verification=max_spec_len >= 3 and bool(rejection_sampler_config.enable_block_verify),
+        entropy_verification=bool(rejection_sampler_config.enable_entropy_verify),
+        selected_vocabulary=target_indices is not None,
+        draft_probabilities_present=draft_probs is not None,
+    )
+    if _try_embedded_recovered_sampling(
+        cu_num_draft_tokens,
+        draft_token_ids,
+        draft_probs,
+        target_probs,
+        q,
+        max_spec_len,
+        recovered_token_ids,
+        embedded_features,
+        all_random=sampling_metadata.all_random,
+    ):
+        return recovered_token_ids
+
     if HAS_TRITON:
         sample_recovered_tokens_kernel[(batch_size, max_spec_len)](
             recovered_token_ids,
