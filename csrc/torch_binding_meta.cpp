@@ -1,3 +1,7 @@
+#include <cstdint>
+#include <cmath>
+#include <limits>
+
 #include <torch/extension.h>
 #include <torch/library.h>
 #include <torch/version.h>
@@ -35,6 +39,412 @@
 
 namespace vllm_ascend {
 namespace meta {
+inline at::Tensor npu_adn_fused_infer_attention_meta(
+    const at::Tensor& query,
+    at::TensorList key,
+    at::TensorList value,
+    const c10::optional<at::Tensor>& attn_mask,
+    c10::OptionalArrayRef<c10::SymInt> actual_seq_lengths_q,
+    c10::OptionalArrayRef<c10::SymInt> actual_seq_lengths_kv,
+    const c10::optional<at::Tensor>& dequant_scale1,
+    const c10::optional<at::Tensor>& quant_scale1,
+    const c10::optional<at::Tensor>& dequant_scale2,
+    const c10::optional<at::Tensor>& quant_scale2,
+    const c10::optional<at::Tensor>& quant_offset2,
+    const c10::optional<at::Tensor>& antiquant_scale,
+    const c10::optional<at::Tensor>& antiquant_offset,
+    const c10::optional<at::Tensor>& block_table,
+    const c10::optional<at::Tensor>& kv_padding_size,
+    int64_t num_heads,
+    double scale_value,
+    c10::string_view input_layout,
+    int64_t num_key_value_heads,
+    int64_t block_size,
+    int64_t inner_precise)
+{
+    constexpr int64_t max_attr = std::numeric_limits<uint32_t>::max();
+    TORCH_CHECK(key.size() == 1 && value.size() == 1,
+                "npu_adn_fused_infer_attention: key and value lists must each contain exactly one tensor");
+    const at::Tensor& key_cache = key[0];
+    const at::Tensor& value_cache = value[0];
+    const std::string layout(input_layout);
+    TORCH_CHECK(layout == "BSND" || layout == "TND",
+                "npu_adn_fused_infer_attention: input_layout must be BSND or TND");
+    TORCH_CHECK(query.dim() == (layout == "BSND" ? 4 : 3),
+                "npu_adn_fused_infer_attention: query rank does not match input_layout");
+    TORCH_CHECK(query.scalar_type() == at::kHalf &&
+                    key_cache.scalar_type() == at::kHalf &&
+                    value_cache.scalar_type() == at::kHalf,
+                "npu_adn_fused_infer_attention: query, key, and value must be float16");
+    TORCH_CHECK(key_cache.dim() == 4 && value_cache.dim() == 4,
+                "npu_adn_fused_infer_attention: key and value caches must be rank 4 NZ tensors");
+    for (int64_t index = 0; index < 4; ++index) {
+        TORCH_CHECK(key_cache.sym_size(index) == value_cache.sym_size(index),
+                    "npu_adn_fused_infer_attention: key and value cache shapes must match");
+    }
+
+    TORCH_CHECK(num_heads > 0 && num_heads <= max_attr,
+                "npu_adn_fused_infer_attention: num_heads must be a positive uint32 value");
+    TORCH_CHECK(num_key_value_heads > 0 && num_key_value_heads <= num_heads &&
+                    num_key_value_heads <= max_attr &&
+                    num_heads % num_key_value_heads == 0,
+                "npu_adn_fused_infer_attention: num_key_value_heads must positively divide num_heads");
+    TORCH_CHECK(num_heads / num_key_value_heads <= 64,
+                "npu_adn_fused_infer_attention: query heads per KV head must not exceed 64");
+    TORCH_CHECK(block_size > 0 && block_size <= max_attr && block_size % 16 == 0,
+                "npu_adn_fused_infer_attention: block_size must be positive and divisible by 16");
+    TORCH_CHECK(inner_precise == 2,
+                "npu_adn_fused_infer_attention: only inner_precise=2 is supported");
+    TORCH_CHECK(std::isfinite(scale_value),
+                "npu_adn_fused_infer_attention: scale_value must be finite");
+
+    const c10::SymInt head_dim = query.sym_size(query.dim() - 1);
+    TORCH_CHECK(head_dim > 0 && head_dim <= 256,
+                "npu_adn_fused_infer_attention: head dimension must be in [1, 256]");
+    TORCH_CHECK(query.sym_size(query.dim() - 2) == num_heads,
+                "npu_adn_fused_infer_attention: query head dimension must equal num_heads");
+    TORCH_CHECK(head_dim * block_size <= 16384,
+                "npu_adn_fused_infer_attention: head_dim * block_size must not exceed 16384");
+    TORCH_CHECK(key_cache.sym_size(0) > 0 && key_cache.sym_size(1) > 0 &&
+                    key_cache.sym_size(2) == block_size &&
+                    key_cache.sym_size(3) == 16,
+                "npu_adn_fused_infer_attention: invalid physical NZ cache shape");
+    TORCH_CHECK(key_cache.sym_size(1) * 16 == num_key_value_heads * head_dim,
+                "npu_adn_fused_infer_attention: NZ cache capacity must equal KV heads times head_dim");
+
+    TORCH_CHECK(actual_seq_lengths_q.has_value() && actual_seq_lengths_kv.has_value(),
+                "npu_adn_fused_infer_attention: query and KV sequence lengths are required");
+    const int64_t batch_size =
+        static_cast<int64_t>(actual_seq_lengths_q->size());
+    TORCH_CHECK(batch_size > 0 &&
+                    static_cast<int64_t>(actual_seq_lengths_kv->size()) == batch_size,
+                "npu_adn_fused_infer_attention: sequence length lists must match the batch size");
+    if (layout == "BSND") {
+        TORCH_CHECK(query.sym_size(0) == batch_size,
+                    "npu_adn_fused_infer_attention: sequence length lists must match the query batch size");
+    }
+    TORCH_CHECK(block_table.has_value() && block_table->dim() == 2 &&
+                    block_table->scalar_type() == at::kInt &&
+                    block_table->sym_size(0) == batch_size &&
+                    block_table->sym_size(1) > 0,
+                "npu_adn_fused_infer_attention: block_table must be int32 [batch, max_blocks]");
+    TORCH_CHECK(!dequant_scale1.has_value() && !quant_scale1.has_value() &&
+                    !dequant_scale2.has_value() && !quant_scale2.has_value() &&
+                    !quant_offset2.has_value() && !antiquant_scale.has_value() &&
+                    !antiquant_offset.has_value() && !kv_padding_size.has_value(),
+                "npu_adn_fused_infer_attention: quantization, antiquantization, and KV padding are unsupported");
+    TORCH_CHECK(query.is_contiguous() && key_cache.is_contiguous() &&
+                    value_cache.is_contiguous() && block_table->is_contiguous() &&
+                    (!attn_mask.has_value() || attn_mask->is_contiguous()),
+                "npu_adn_fused_infer_attention: all tensors must be contiguous");
+    if (attn_mask.has_value()) {
+        TORCH_CHECK(attn_mask->scalar_type() == at::kHalf && attn_mask->dim() == 2,
+                    "npu_adn_fused_infer_attention: compressed attention mask must be rank-2 float16");
+        const bool valid_128 = query.sym_size(query.dim() - 1) == 128 &&
+            attn_mask->sym_size(0) == 191 && attn_mask->sym_size(1) == 128;
+        const bool valid_256 = query.sym_size(query.dim() - 1) == 256 &&
+            attn_mask->sym_size(0) == 95 && attn_mask->sym_size(1) == 64;
+        TORCH_CHECK(valid_128 || valid_256,
+                    "npu_adn_fused_infer_attention: invalid compressed mask shape");
+    }
+    return at::empty_symint(query.sym_sizes(), query.options());
+}
+
+inline std::tuple<at::Tensor, at::Tensor> npu_adn_rms_norm_meta(
+    const at::Tensor& x, const at::Tensor& gamma, double epsilon)
+{
+    TORCH_CHECK(x.dim() >= 1 && x.dim() <= 8,
+                "npu_adn_rms_norm: x rank must be between 1 and 8");
+    TORCH_CHECK(gamma.dim() >= 1 && gamma.dim() <= 8,
+                "npu_adn_rms_norm: gamma rank must be between 1 and 8");
+    TORCH_CHECK(gamma.dim() <= x.dim(),
+                "npu_adn_rms_norm: gamma rank must not exceed x rank");
+    TORCH_CHECK(std::isfinite(epsilon) && epsilon >= 0.0,
+                "npu_adn_rms_norm: epsilon must be finite and non-negative");
+
+    const int64_t normalized_start = x.dim() - gamma.dim();
+    for (int64_t index = 0; index < normalized_start; ++index) {
+        TORCH_CHECK(x.sym_size(index) != 0,
+                    "npu_adn_rms_norm: zero-sized dimensions are not supported");
+    }
+    for (int64_t index = 0; index < gamma.dim(); ++index) {
+        TORCH_CHECK(gamma.sym_size(index) != 0,
+                    "npu_adn_rms_norm: zero-sized dimensions are not supported");
+        TORCH_CHECK(gamma.sym_size(index) == x.sym_size(normalized_start + index),
+                    "npu_adn_rms_norm: gamma shape must equal the trailing x shape");
+    }
+
+    const at::ScalarType x_dtype = x.scalar_type();
+    const at::ScalarType gamma_dtype = gamma.scalar_type();
+#ifdef ASCEND_PLATFORM_310P
+    const bool supported_dtype =
+        (x_dtype == at::kHalf && gamma_dtype == at::kHalf) ||
+        (x_dtype == at::kFloat && gamma_dtype == at::kFloat);
+#else
+    const bool supported_dtype =
+        (x_dtype == at::kHalf &&
+         (gamma_dtype == at::kHalf || gamma_dtype == at::kFloat)) ||
+        (x_dtype == at::kBFloat16 &&
+         (gamma_dtype == at::kBFloat16 || gamma_dtype == at::kFloat)) ||
+        (x_dtype == at::kFloat && gamma_dtype == at::kFloat);
+#endif
+    TORCH_CHECK(supported_dtype,
+                "npu_adn_rms_norm: unsupported x/gamma dtype combination");
+    TORCH_CHECK(x.is_contiguous() && gamma.is_contiguous(),
+                "npu_adn_rms_norm: x and gamma must be contiguous ND tensors");
+
+    at::SmallVector<c10::SymInt, 8> rstd_shape;
+    rstd_shape.reserve(x.dim());
+    for (int64_t index = 0; index < normalized_start; ++index) {
+        rstd_shape.emplace_back(x.sym_size(index));
+    }
+    for (int64_t index = normalized_start; index < x.dim(); ++index) {
+        rstd_shape.emplace_back(1);
+    }
+    return std::make_tuple(
+        at::empty_symint(x.sym_sizes(), x.options()),
+        at::empty_symint(c10::SymIntArrayRef(rstd_shape),
+                         x.options().dtype(at::kFloat)));
+}
+
+inline at::Tensor npu_adn_quant_matmul_dequant_meta(
+    const at::Tensor& x,
+    const at::Tensor& quantized_weight,
+    const at::Tensor& weight_scale,
+    const c10::optional<at::Tensor>& bias,
+    const c10::optional<at::Tensor>& x_scale,
+    const c10::optional<at::Tensor>& x_offset,
+    const c10::optional<at::Tensor>& smooth_scale,
+    c10::string_view quant_mode)
+{
+    TORCH_CHECK(x.dim() == 2,
+                "npu_adn_quant_matmul_dequant: x must have shape [M, K]");
+    TORCH_CHECK(x.scalar_type() == at::kHalf,
+                "npu_adn_quant_matmul_dequant: x must be float16");
+    TORCH_CHECK(quantized_weight.scalar_type() == at::kChar,
+                "npu_adn_quant_matmul_dequant: quantized_weight must be int8");
+    TORCH_CHECK(quantized_weight.dim() == 2 || quantized_weight.dim() == 4,
+                "npu_adn_quant_matmul_dequant: quantized_weight must be "
+                "logical ND [N, K] or physical NZ [K1, N1, 16, 32]");
+    TORCH_CHECK(weight_scale.dim() == 1 &&
+                    weight_scale.scalar_type() == at::kFloat,
+                "npu_adn_quant_matmul_dequant: weight_scale must be float32 [N]");
+    TORCH_CHECK(x.sym_size(0) > 0 && x.sym_size(1) > 0,
+                "npu_adn_quant_matmul_dequant: empty x is not supported");
+
+    c10::SymInt n = quantized_weight.sym_size(0);
+    if (quantized_weight.dim() == 2) {
+        TORCH_CHECK(quantized_weight.sym_size(1) == x.sym_size(1),
+                    "npu_adn_quant_matmul_dequant: x and weight K dimensions must match");
+        TORCH_CHECK(n % 16 == 0 && x.sym_size(1) % 16 == 0,
+                    "npu_adn_quant_matmul_dequant: ND weight N and K must be aligned to 16");
+    } else {
+        TORCH_CHECK(quantized_weight.dim() == 4,
+                    "npu_adn_quant_matmul_dequant: quantized_weight must be "
+                    "logical ND [N, K] or physical NZ [K1, N1, 16, 32]");
+        TORCH_CHECK(quantized_weight.sym_size(2) == 16 &&
+                        quantized_weight.sym_size(3) == 32,
+                    "npu_adn_quant_matmul_dequant: invalid physical NZ shape");
+        const c10::SymInt physical_k =
+            quantized_weight.sym_size(0) * quantized_weight.sym_size(3);
+        TORCH_CHECK(x.sym_size(1) <= physical_k &&
+                        ((x.sym_size(1) + 31) / 32) * 32 == physical_k,
+                    "npu_adn_quant_matmul_dequant: x K does not match the padded NZ weight");
+        n = quantized_weight.sym_size(1) * quantized_weight.sym_size(2);
+    }
+    TORCH_CHECK(n > 0,
+                "npu_adn_quant_matmul_dequant: output N must be positive");
+    TORCH_CHECK(weight_scale.sym_size(0) == n,
+                "npu_adn_quant_matmul_dequant: weight_scale length must equal N");
+
+    const std::string quant_mode_string(quant_mode);
+    TORCH_CHECK(quant_mode_string == "pertoken" ||
+                    quant_mode_string == "pertensor",
+                "npu_adn_quant_matmul_dequant: quant_mode must be "
+                "'pertoken' or 'pertensor'");
+    TORCH_CHECK(!bias.has_value(),
+                "npu_adn_quant_matmul_dequant: bias is not supported");
+    TORCH_CHECK(!x_offset.has_value(),
+                "npu_adn_quant_matmul_dequant: x_offset is not supported");
+
+    if (x_scale.has_value()) {
+        TORCH_CHECK(x_scale->scalar_type() == at::kFloat,
+                    "npu_adn_quant_matmul_dequant: x_scale must be float32");
+        if (quant_mode_string == "pertoken") {
+            TORCH_CHECK(x_scale->dim() == 1 &&
+                            x_scale->sym_size(0) == x.sym_size(0),
+                        "npu_adn_quant_matmul_dequant: per-token x_scale must have shape [M]");
+        } else {
+            TORCH_CHECK(x_scale->dim() == 0 ||
+                            (x_scale->dim() == 1 &&
+                             x_scale->sym_size(0) == 1),
+                        "npu_adn_quant_matmul_dequant: per-tensor x_scale must be scalar or [1]");
+        }
+    } else {
+        TORCH_CHECK(quant_mode_string == "pertoken",
+                    "npu_adn_quant_matmul_dequant: dynamic quantization only supports per-token mode");
+    }
+
+    if (smooth_scale.has_value()) {
+        TORCH_CHECK(smooth_scale->scalar_type() == at::kHalf &&
+                        smooth_scale->dim() == 1 &&
+                        smooth_scale->sym_size(0) == x.sym_size(1),
+                    "npu_adn_quant_matmul_dequant: smooth_scale must be float16 [K]");
+    }
+    TORCH_CHECK(quantized_weight.is_contiguous(),
+                "npu_adn_quant_matmul_dequant: quantized_weight must be contiguous");
+
+    return at::empty_symint({x.sym_size(0), n}, x.options());
+}
+
+inline void check_adn_reshape_and_cache_nz_meta_args(
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& key_cache,
+    const at::Tensor& value_cache,
+    const at::Tensor& slot_mapping)
+{
+    TORCH_CHECK(key.dim() == 3 && value.dim() == 3,
+                "npu_adn_reshape_and_cache_nz: key and value must be rank 3");
+    TORCH_CHECK(key_cache.dim() == 4 && value_cache.dim() == 4,
+                "npu_adn_reshape_and_cache_nz: caches must be rank 4");
+    TORCH_CHECK(slot_mapping.dim() == 1,
+                "npu_adn_reshape_and_cache_nz: slot_mapping must be rank 1");
+    TORCH_CHECK(key.scalar_type() == at::kHalf && value.scalar_type() == at::kHalf &&
+                    key_cache.scalar_type() == at::kHalf && value_cache.scalar_type() == at::kHalf,
+                "npu_adn_reshape_and_cache_nz: key, value, and caches must be float16");
+    TORCH_CHECK(slot_mapping.scalar_type() == at::kInt,
+                "npu_adn_reshape_and_cache_nz: slot_mapping must be int32");
+    TORCH_CHECK(key.sym_size(0) > 0 && key.sym_size(1) > 0 &&
+                    key.sym_size(2) > 0 && value.sym_size(2) > 0,
+                "npu_adn_reshape_and_cache_nz: token and head dimensions must be positive");
+    TORCH_CHECK(value.sym_size(0) == key.sym_size(0) &&
+                    slot_mapping.sym_size(0) == key.sym_size(0) &&
+                    value.sym_size(1) == key.sym_size(1),
+                "npu_adn_reshape_and_cache_nz: token and head dimensions must match");
+    TORCH_CHECK(key.sym_size(2) % 16 == 0 && value.sym_size(2) % 16 == 0,
+                "npu_adn_reshape_and_cache_nz: head sizes must be multiples of 16");
+    TORCH_CHECK(key_cache.sym_size(0) > 0 && key_cache.sym_size(2) > 0 &&
+                    value_cache.sym_size(0) == key_cache.sym_size(0) &&
+                    value_cache.sym_size(2) == key_cache.sym_size(2),
+                "npu_adn_reshape_and_cache_nz: cache block geometry is invalid");
+    TORCH_CHECK(key_cache.sym_size(3) == 16 && value_cache.sym_size(3) == 16,
+                "npu_adn_reshape_and_cache_nz: cache innermost dimensions must be 16");
+    TORCH_CHECK(key_cache.sym_size(1) * key_cache.sym_size(3) ==
+                    key.sym_size(1) * key.sym_size(2) &&
+                    value_cache.sym_size(1) * value_cache.sym_size(3) ==
+                    value.sym_size(1) * value.sym_size(2),
+                "npu_adn_reshape_and_cache_nz: cache capacity does not match key/value heads");
+    TORCH_CHECK(key.is_contiguous() && value.is_contiguous() &&
+                    key_cache.is_contiguous() && value_cache.is_contiguous() &&
+                    slot_mapping.is_contiguous(),
+                "npu_adn_reshape_and_cache_nz: all tensors must be contiguous");
+}
+
+inline std::tuple<at::Tensor, at::Tensor> npu_adn_reshape_and_cache_nz_meta(
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& key_cache,
+    const at::Tensor& value_cache,
+    const at::Tensor& slot_mapping)
+{
+    check_adn_reshape_and_cache_nz_meta_args(
+        key, value, key_cache, value_cache, slot_mapping);
+    return std::make_tuple(
+        at::empty_symint(key_cache.sym_sizes(), key_cache.options()),
+        at::empty_symint(value_cache.sym_sizes(), value_cache.options()));
+}
+
+inline void npu_adn_reshape_and_cache_nz_inplace_meta(
+    const at::Tensor& key,
+    const at::Tensor& value,
+    at::Tensor& key_cache,
+    at::Tensor& value_cache,
+    const at::Tensor& slot_mapping)
+{
+    check_adn_reshape_and_cache_nz_meta_args(
+        key, value, key_cache, value_cache, slot_mapping);
+}
+
+inline at::Tensor& npu_adn_rejection_random_sampling_meta(
+    const at::Tensor& cu_num_draft_tokens,
+    const at::Tensor& draft_token_ids,
+    const c10::optional<at::Tensor>& draft_probs,
+    const at::Tensor& target_probs,
+    const at::Tensor& bonus_token_ids,
+    const at::Tensor& recovered_token_ids,
+    const at::Tensor& uniform_probs,
+    const at::Tensor& is_greedy,
+    int64_t aligned_len,
+    int64_t vocab_size,
+    at::Tensor& out)
+{
+    TORCH_CHECK(cu_num_draft_tokens.dim() == 1 &&
+                    draft_token_ids.dim() == 1 &&
+                    recovered_token_ids.dim() == 1 &&
+                    uniform_probs.dim() == 1,
+                "npu_adn_rejection_random_sampling: cumulative counts and token vectors must be rank 1");
+    TORCH_CHECK(target_probs.dim() == 2 && out.dim() == 2,
+                "npu_adn_rejection_random_sampling: target_probs and out must be rank 2");
+    TORCH_CHECK(bonus_token_ids.dim() == 1 ||
+                    (bonus_token_ids.dim() == 2 && bonus_token_ids.sym_size(1) == 1),
+                "npu_adn_rejection_random_sampling: invalid bonus_token_ids shape");
+    TORCH_CHECK(is_greedy.dim() == 1,
+                "npu_adn_rejection_random_sampling: is_greedy must be rank 1");
+    TORCH_CHECK(target_probs.sym_size(0) == draft_token_ids.sym_size(0) &&
+                    recovered_token_ids.sym_size(0) == draft_token_ids.sym_size(0) &&
+                    uniform_probs.sym_size(0) == draft_token_ids.sym_size(0),
+                "npu_adn_rejection_random_sampling: flattened token counts must match");
+    TORCH_CHECK(target_probs.sym_size(1) == vocab_size,
+                "npu_adn_rejection_random_sampling: target_probs vocabulary mismatch");
+    TORCH_CHECK(out.sym_size(0) == cu_num_draft_tokens.sym_size(0) &&
+                    bonus_token_ids.sym_size(0) == cu_num_draft_tokens.sym_size(0) &&
+                    is_greedy.sym_size(0) == cu_num_draft_tokens.sym_size(0),
+                "npu_adn_rejection_random_sampling: batch dimensions must match");
+    TORCH_CHECK(aligned_len >= out.sym_size(1) && aligned_len % 8 == 0,
+                "npu_adn_rejection_random_sampling: invalid aligned_len");
+    if (draft_probs.has_value()) {
+        TORCH_CHECK(draft_probs->dim() == 2 &&
+                        draft_probs->sym_size(0) == target_probs.sym_size(0) &&
+                        draft_probs->sym_size(1) == target_probs.sym_size(1),
+                    "npu_adn_rejection_random_sampling: draft_probs shape mismatch");
+    }
+    return out;
+}
+
+inline at::Tensor& npu_adn_sample_recovered_token_meta(
+    const at::Tensor& cu_num_draft_tokens,
+    const at::Tensor& draft_token_ids,
+    const c10::optional<at::Tensor>& draft_probs,
+    const at::Tensor& target_probs,
+    const at::Tensor& q,
+    int64_t vocab_size,
+    int64_t max_spec_len,
+    at::Tensor& output_token_ids)
+{
+    TORCH_CHECK(cu_num_draft_tokens.dim() == 1,
+                "npu_adn_sample_recovered_token: cu_num_draft_tokens must be rank 1");
+    TORCH_CHECK(draft_token_ids.dim() == 1 && output_token_ids.dim() == 1,
+                "npu_adn_sample_recovered_token: token ids and output must be rank 1");
+    TORCH_CHECK(target_probs.dim() == 2 && q.dim() == 2,
+                "npu_adn_sample_recovered_token: target_probs and q must be rank 2");
+    TORCH_CHECK(target_probs.sym_size(0) == draft_token_ids.sym_size(0) &&
+                    target_probs.sym_size(1) == vocab_size,
+                "npu_adn_sample_recovered_token: target_probs shape mismatch");
+    TORCH_CHECK(q.sym_size(0) == cu_num_draft_tokens.sym_size(0) &&
+                    q.sym_size(1) == vocab_size,
+                "npu_adn_sample_recovered_token: q shape mismatch");
+    TORCH_CHECK(output_token_ids.sym_size(0) == draft_token_ids.sym_size(0),
+                "npu_adn_sample_recovered_token: output length mismatch");
+    TORCH_CHECK(max_spec_len > 0,
+                "npu_adn_sample_recovered_token: max_spec_len must be positive");
+    if (draft_probs.has_value()) {
+        TORCH_CHECK(draft_probs->sym_size(0) == target_probs.sym_size(0) &&
+                        draft_probs->sym_size(1) == target_probs.sym_size(1),
+                    "npu_adn_sample_recovered_token: draft_probs shape mismatch");
+    }
+    return output_token_ids;
+}
 const int64_t INT4_NUMS_IN_INT32 = 8;
 constexpr int64_t DSA_SLOT_MAPPING_FLAT = 1;
 constexpr int64_t DSA_SLOT_MAPPING_BLOCK_OFFSET = 2;
@@ -109,6 +519,121 @@ void device_print_meta(c10::string_view msg)
 void device_print_tensor_meta(const at::Tensor& tensor)
 {
     (void)tensor;
+}
+
+at::Tensor& npu_adn_expand_meta(
+    const at::Tensor& input_values,
+    const at::Tensor& cu_num_tokens,
+    int64_t replace_from,
+    int64_t replace_to,
+    at::Tensor& out)
+{
+    TORCH_CHECK(input_values.dim() == 1,
+                "npu_adn_expand: input_values must be rank 1");
+    TORCH_CHECK(cu_num_tokens.dim() == 1,
+                "npu_adn_expand: cu_num_tokens must be rank 1");
+    TORCH_CHECK(out.dim() == 1,
+                "npu_adn_expand: out must be rank 1");
+    TORCH_CHECK(input_values.scalar_type() == at::kInt ||
+                    input_values.scalar_type() == at::kFloat,
+                "npu_adn_expand: input_values must be int32 or float32");
+    TORCH_CHECK(cu_num_tokens.scalar_type() == at::kInt,
+                "npu_adn_expand: cu_num_tokens must be int32");
+    TORCH_CHECK(out.scalar_type() == input_values.scalar_type(),
+                "npu_adn_expand: out dtype must match input_values dtype");
+    TORCH_CHECK(input_values.sym_size(0) == cu_num_tokens.sym_size(0),
+                "npu_adn_expand: input_values and cu_num_tokens must have "
+                "the same length");
+    TORCH_CHECK(input_values.sym_size(0) > 0,
+                "npu_adn_expand: at least one request is required");
+    TORCH_CHECK(!out.is_alias_of(input_values) &&
+                    !out.is_alias_of(cu_num_tokens),
+                "npu_adn_expand: out must not alias an input tensor");
+    TORCH_CHECK(input_values.is_contiguous() &&
+                    cu_num_tokens.is_contiguous() && out.is_contiguous(),
+                "npu_adn_expand: all tensors must be contiguous ND tensors");
+
+    constexpr int64_t int32_min = std::numeric_limits<int32_t>::min();
+    constexpr int64_t int32_max = std::numeric_limits<int32_t>::max();
+    TORCH_CHECK(input_values.sym_size(0) <= int32_max,
+                "npu_adn_expand: request count must fit in int32");
+    TORCH_CHECK(out.sym_size(0) <= int32_max,
+                "npu_adn_expand: output length must fit in int32");
+    TORCH_CHECK(replace_from >= int32_min && replace_from <= int32_max,
+                "npu_adn_expand: replace_from must fit in int32");
+    TORCH_CHECK(replace_to >= int32_min && replace_to <= int32_max,
+                "npu_adn_expand: replace_to must fit in int32");
+    return out;
+}
+
+at::Tensor& npu_adn_rejection_greedy_sampling_meta(
+    const at::Tensor& cu_num_draft_tokens,
+    const at::Tensor& draft_token_ids,
+    const at::Tensor& target_argmax,
+    const at::Tensor& bonus_token_ids,
+    const c10::optional<at::Tensor>& is_greedy,
+    int64_t max_spec_len,
+    at::Tensor& out)
+{
+    constexpr int64_t token_alignment = 8;
+    constexpr int64_t int32_max = std::numeric_limits<int32_t>::max();
+
+    TORCH_CHECK(cu_num_draft_tokens.dim() == 1,
+                "npu_adn_rejection_greedy_sampling: cu_num_draft_tokens must be rank 1");
+    TORCH_CHECK(draft_token_ids.dim() == 1,
+                "npu_adn_rejection_greedy_sampling: draft_token_ids must be rank 1");
+    TORCH_CHECK(target_argmax.dim() == 1,
+                "npu_adn_rejection_greedy_sampling: target_argmax must be rank 1");
+    TORCH_CHECK(bonus_token_ids.dim() == 1 ||
+                    (bonus_token_ids.dim() == 2 && bonus_token_ids.sym_size(1) == 1),
+                "npu_adn_rejection_greedy_sampling: bonus_token_ids must have shape [batch] or [batch, 1]");
+    TORCH_CHECK(out.dim() == 2,
+                "npu_adn_rejection_greedy_sampling: out must be rank 2");
+
+    TORCH_CHECK(cu_num_draft_tokens.scalar_type() == at::kInt,
+                "npu_adn_rejection_greedy_sampling: cu_num_draft_tokens must be int32");
+    TORCH_CHECK(draft_token_ids.scalar_type() == at::kInt,
+                "npu_adn_rejection_greedy_sampling: draft_token_ids must be int32");
+    TORCH_CHECK(target_argmax.scalar_type() == at::kLong,
+                "npu_adn_rejection_greedy_sampling: target_argmax must be int64");
+    TORCH_CHECK(bonus_token_ids.scalar_type() == at::kInt,
+                "npu_adn_rejection_greedy_sampling: bonus_token_ids must be int32");
+    TORCH_CHECK(out.scalar_type() == at::kInt,
+                "npu_adn_rejection_greedy_sampling: out must be int32");
+
+    const c10::SymInt batch_size = cu_num_draft_tokens.sym_size(0);
+    TORCH_CHECK(batch_size > 0,
+                "npu_adn_rejection_greedy_sampling: at least one request is required");
+    TORCH_CHECK(batch_size <= int32_max,
+                "npu_adn_rejection_greedy_sampling: batch size must fit in int32");
+    TORCH_CHECK(draft_token_ids.sym_size(0) == target_argmax.sym_size(0),
+                "npu_adn_rejection_greedy_sampling: draft_token_ids and target_argmax must have the same length");
+    TORCH_CHECK(draft_token_ids.sym_size(0) <= int32_max,
+                "npu_adn_rejection_greedy_sampling: token count must fit in int32");
+    TORCH_CHECK(bonus_token_ids.sym_size(0) == batch_size,
+                "npu_adn_rejection_greedy_sampling: bonus_token_ids batch mismatch");
+    TORCH_CHECK(max_spec_len >= 0 && max_spec_len <= int32_max - token_alignment,
+                "npu_adn_rejection_greedy_sampling: max_spec_len is out of range");
+
+    const int64_t logical_len = max_spec_len + 1;
+    TORCH_CHECK(out.sym_size(0) == batch_size && out.sym_size(1) == logical_len,
+                "npu_adn_rejection_greedy_sampling: out must have shape [batch, max_spec_len + 1]");
+    if (is_greedy.has_value()) {
+        TORCH_CHECK(is_greedy->dim() == 1 && is_greedy->sym_size(0) == batch_size,
+                    "npu_adn_rejection_greedy_sampling: is_greedy must have shape [batch]");
+        TORCH_CHECK(is_greedy->scalar_type() == at::kBool,
+                    "npu_adn_rejection_greedy_sampling: is_greedy must be bool");
+    }
+
+    TORCH_CHECK(cu_num_draft_tokens.is_contiguous() && draft_token_ids.is_contiguous() &&
+                    target_argmax.is_contiguous() && bonus_token_ids.is_contiguous() &&
+                    (!is_greedy.has_value() || is_greedy->is_contiguous()) && out.is_contiguous(),
+                "npu_adn_rejection_greedy_sampling: all tensors must be contiguous ND tensors");
+    TORCH_CHECK(!out.is_alias_of(cu_num_draft_tokens) && !out.is_alias_of(draft_token_ids) &&
+                    !out.is_alias_of(target_argmax) && !out.is_alias_of(bonus_token_ids) &&
+                    (!is_greedy.has_value() || !out.is_alias_of(*is_greedy)),
+                "npu_adn_rejection_greedy_sampling: out must not alias an input tensor");
+    return out;
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> grouped_matmul_swiglu_quant(
@@ -1689,6 +2214,21 @@ void store_kv_block(
 // Pybind on Ascend 310P
 namespace {
 TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
+    ops.impl("npu_adn_fused_infer_attention",
+             &vllm_ascend::meta::npu_adn_fused_infer_attention_meta);
+    ops.impl("npu_adn_rms_norm", &vllm_ascend::meta::npu_adn_rms_norm_meta);
+    ops.impl("npu_adn_quant_matmul_dequant",
+             &vllm_ascend::meta::npu_adn_quant_matmul_dequant_meta);
+    ops.impl("npu_adn_reshape_and_cache_nz",
+             &vllm_ascend::meta::npu_adn_reshape_and_cache_nz_meta);
+    ops.impl("npu_adn_reshape_and_cache_nz_inplace",
+             &vllm_ascend::meta::npu_adn_reshape_and_cache_nz_inplace_meta);
+    // ADN expand
+    ops.impl("npu_adn_expand", &vllm_ascend::meta::npu_adn_expand_meta);
+    ops.impl("npu_adn_rejection_greedy_sampling",
+             &vllm_ascend::meta::npu_adn_rejection_greedy_sampling_meta);
+    ops.impl("npu_adn_rejection_random_sampling", &vllm_ascend::meta::npu_adn_rejection_random_sampling_meta);
+    ops.impl("npu_adn_sample_recovered_token", &vllm_ascend::meta::npu_adn_sample_recovered_token_meta);
     // causal_conv1d_310
     ops.impl("npu_causal_conv1d_310", &vllm_ascend::meta::npu_causal_conv1d_310_meta);
     // npu_recurrent_gated_delta_rule_310
@@ -1703,6 +2243,23 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
 // Pybind on other platform
 namespace {
 TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
+    ops.impl("npu_adn_fused_infer_attention",
+             &vllm_ascend::meta::npu_adn_fused_infer_attention_meta);
+    ops.impl("npu_adn_rms_norm", &vllm_ascend::meta::npu_adn_rms_norm_meta);
+    ops.impl("npu_adn_quant_matmul_dequant",
+             &vllm_ascend::meta::npu_adn_quant_matmul_dequant_meta);
+    ops.impl("npu_adn_reshape_and_cache_nz",
+             &vllm_ascend::meta::npu_adn_reshape_and_cache_nz_meta);
+    ops.impl("npu_adn_reshape_and_cache_nz_inplace",
+             &vllm_ascend::meta::npu_adn_reshape_and_cache_nz_inplace_meta);
+    // ADN expand
+    ops.impl("npu_adn_expand", &vllm_ascend::meta::npu_adn_expand_meta);
+    ops.impl("npu_adn_rejection_greedy_sampling",
+             &vllm_ascend::meta::npu_adn_rejection_greedy_sampling_meta);
+    ops.impl("npu_adn_rejection_random_sampling",
+             &vllm_ascend::meta::npu_adn_rejection_random_sampling_meta);
+    ops.impl("npu_adn_sample_recovered_token",
+             &vllm_ascend::meta::npu_adn_sample_recovered_token_meta);
     //Gemma rmsnorm meta implementation
     ops.impl("npu_gemma_rms_norm", &vllm_ascend::meta::npu_gemma_rms_norm_meta);
     // recurrent_gated_delta_rule meta implementation

@@ -29,7 +29,15 @@
 #include "ops.h"
 #include "utils.h"
 #include "aclnn_torch_adapter/op_api_common.h"
+#include "attention/adn_fused_infer_attention/adn_fused_infer_attention_torch_adpt.h"
+#include "attention/adn_reshape_and_cache_nz/adn_reshape_and_cache_nz_torch_adpt.h"
+#include "attention/adn_rms_norm/adn_rms_norm_torch_adpt.h"
+#include "gmm/adn_quant_matmul_dequant/adn_quant_matmul_dequant_torch_adpt.h"
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
+#include "moe/adn_expand/adn_expand_torch_adpt.h"
+#include "moe/adn_rejection_greedy_sampling/adn_rejection_greedy_sampling_torch_adpt.h"
+#include "moe/adn_rejection_random_sampling/adn_rejection_random_sampling_torch_adpt.h"
+#include "moe/adn_sample_recovered_token/adn_sample_recovered_token_torch_adpt.h"
 #include "moe/apply_top_k_top_p_custom/apply_top_k_top_p_custom_torch_adpt.h"
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 #include "batch_matmul_transpose/batch_matmul_transpose_torch_adpt.h"
@@ -2109,6 +2117,63 @@ std::vector<int64_t> get_npu_storage_shape(const at::Tensor& tensor)
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
     ops.def(
+        "npu_adn_fused_infer_attention("
+        "Tensor query, Tensor[] key, Tensor[] value, *, "
+        "Tensor? attn_mask=None, SymInt[]? actual_seq_lengths_q=None, "
+        "SymInt[]? actual_seq_lengths_kv=None, Tensor? dequant_scale1=None, "
+        "Tensor? quant_scale1=None, Tensor? dequant_scale2=None, "
+        "Tensor? quant_scale2=None, Tensor? quant_offset2=None, "
+        "Tensor? antiquant_scale=None, Tensor? antiquant_offset=None, "
+        "Tensor? block_table=None, Tensor? kv_padding_size=None, "
+        "int num_heads=1, float scale_value=1.0, str input_layout='BSH', "
+        "int num_key_value_heads=0, int block_size=0, "
+        "int inner_precise=1) -> Tensor");
+    ops.impl("npu_adn_fused_infer_attention", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_fused_infer_attention);
+    ops.def(
+        "npu_adn_rms_norm(Tensor x, Tensor gamma, float epsilon=1e-6) "
+        "-> (Tensor y, Tensor rstd)");
+    ops.impl("npu_adn_rms_norm", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_rms_norm);
+    ops.def(
+        "npu_adn_quant_matmul_dequant("
+        "Tensor x, Tensor quantized_weight, Tensor weight_scale, *, "
+        "Tensor? bias=None, Tensor? x_scale=None, "
+        "Tensor? x_offset=None, Tensor? smooth_scale=None, "
+        "str quant_mode='pertoken') -> Tensor");
+    ops.impl("npu_adn_quant_matmul_dequant", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_quant_matmul_dequant);
+    ops.def(
+        "npu_adn_reshape_and_cache_nz("
+        "Tensor key, Tensor value, Tensor key_cache, Tensor value_cache, "
+        "Tensor slot_mapping) -> (Tensor key_cache_out, Tensor value_cache_out)");
+    ops.impl("npu_adn_reshape_and_cache_nz", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_reshape_and_cache_nz);
+    ops.def(
+        "npu_adn_reshape_and_cache_nz_inplace("
+        "Tensor key, Tensor value, Tensor(a!) key_cache, "
+        "Tensor(b!) value_cache, Tensor slot_mapping) -> ()");
+    ops.impl("npu_adn_reshape_and_cache_nz_inplace", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_reshape_and_cache_nz_inplace);
+    ops.def(
+        "npu_adn_expand(Tensor input_values, Tensor cu_num_tokens, "
+        "int replace_from, int replace_to, Tensor(a!) out) -> Tensor(a!)");
+    ops.impl("npu_adn_expand", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_expand);
+    ops.def(
+        "npu_adn_rejection_greedy_sampling("
+        "Tensor cu_num_draft_tokens, Tensor draft_token_ids, "
+        "Tensor target_argmax, Tensor bonus_token_ids, Tensor? is_greedy, "
+        "int max_spec_len, Tensor(a!) out) -> Tensor(a!)");
+    ops.impl("npu_adn_rejection_greedy_sampling", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_rejection_greedy_sampling);
+    ops.def("npu_adn_rejection_random_sampling(Tensor cu_num_draft_tokens, Tensor draft_token_ids, Tensor? draft_probs, Tensor target_probs, Tensor bonus_token_ids, Tensor recovered_token_ids, Tensor uniform_probs, Tensor is_greedy, int aligned_len, int vocab_size, Tensor(a!) out) -> Tensor(a!)");
+    ops.impl("npu_adn_rejection_random_sampling", torch::kPrivateUse1, &vllm_ascend::npu_adn_rejection_random_sampling);
+    ops.def("npu_adn_sample_recovered_token(Tensor cu_num_draft_tokens, Tensor draft_token_ids, Tensor? draft_probs, Tensor target_probs, Tensor q, int vocab_size, int max_spec_len, Tensor(a!) output_token_ids) -> Tensor(a!)");
+    ops.impl("npu_adn_sample_recovered_token", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_sample_recovered_token);
+
+    ops.def(
         "npu_causal_conv1d_310(Tensor x, "
         "                         Tensor weight, "
         "                         Tensor? bias, "
@@ -2150,6 +2215,63 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
+    ops.def(
+        "npu_adn_fused_infer_attention("
+        "Tensor query, Tensor[] key, Tensor[] value, *, "
+        "Tensor? attn_mask=None, SymInt[]? actual_seq_lengths_q=None, "
+        "SymInt[]? actual_seq_lengths_kv=None, Tensor? dequant_scale1=None, "
+        "Tensor? quant_scale1=None, Tensor? dequant_scale2=None, "
+        "Tensor? quant_scale2=None, Tensor? quant_offset2=None, "
+        "Tensor? antiquant_scale=None, Tensor? antiquant_offset=None, "
+        "Tensor? block_table=None, Tensor? kv_padding_size=None, "
+        "int num_heads=1, float scale_value=1.0, str input_layout='BSH', "
+        "int num_key_value_heads=0, int block_size=0, "
+        "int inner_precise=1) -> Tensor");
+    ops.impl("npu_adn_fused_infer_attention", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_fused_infer_attention);
+    ops.def(
+        "npu_adn_rms_norm(Tensor x, Tensor gamma, float epsilon=1e-6) "
+        "-> (Tensor y, Tensor rstd)");
+    ops.impl("npu_adn_rms_norm", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_rms_norm);
+    ops.def(
+        "npu_adn_quant_matmul_dequant("
+        "Tensor x, Tensor quantized_weight, Tensor weight_scale, *, "
+        "Tensor? bias=None, Tensor? x_scale=None, "
+        "Tensor? x_offset=None, Tensor? smooth_scale=None, "
+        "str quant_mode='pertoken') -> Tensor");
+    ops.impl("npu_adn_quant_matmul_dequant", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_quant_matmul_dequant);
+    ops.def(
+        "npu_adn_reshape_and_cache_nz("
+        "Tensor key, Tensor value, Tensor key_cache, Tensor value_cache, "
+        "Tensor slot_mapping) -> (Tensor key_cache_out, Tensor value_cache_out)");
+    ops.impl("npu_adn_reshape_and_cache_nz", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_reshape_and_cache_nz);
+    ops.def(
+        "npu_adn_reshape_and_cache_nz_inplace("
+        "Tensor key, Tensor value, Tensor(a!) key_cache, "
+        "Tensor(b!) value_cache, Tensor slot_mapping) -> ()");
+    ops.impl("npu_adn_reshape_and_cache_nz_inplace", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_reshape_and_cache_nz_inplace);
+    ops.def(
+        "npu_adn_expand(Tensor input_values, Tensor cu_num_tokens, "
+        "int replace_from, int replace_to, Tensor(a!) out) -> Tensor(a!)");
+    ops.impl("npu_adn_expand", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_expand);
+    ops.def(
+        "npu_adn_rejection_greedy_sampling("
+        "Tensor cu_num_draft_tokens, Tensor draft_token_ids, "
+        "Tensor target_argmax, Tensor bonus_token_ids, Tensor? is_greedy, "
+        "int max_spec_len, Tensor(a!) out) -> Tensor(a!)");
+    ops.impl("npu_adn_rejection_greedy_sampling", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_rejection_greedy_sampling);
+    ops.def("npu_adn_rejection_random_sampling(Tensor cu_num_draft_tokens, Tensor draft_token_ids, Tensor? draft_probs, Tensor target_probs, Tensor bonus_token_ids, Tensor recovered_token_ids, Tensor uniform_probs, Tensor is_greedy, int aligned_len, int vocab_size, Tensor(a!) out) -> Tensor(a!)");
+    ops.impl("npu_adn_rejection_random_sampling", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_rejection_random_sampling);
+    ops.def("npu_adn_sample_recovered_token(Tensor cu_num_draft_tokens, Tensor draft_token_ids, Tensor? draft_probs, Tensor target_probs, Tensor q, int vocab_size, int max_spec_len, Tensor(a!) output_token_ids) -> Tensor(a!)");
+    ops.impl("npu_adn_sample_recovered_token", torch::kPrivateUse1,
+             &vllm_ascend::npu_adn_sample_recovered_token);
 
     // vLLM-Ascend custom ops
     // Gemma RmsNorm
@@ -2834,3 +2956,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("npu_fused_gdn_gating", torch::kPrivateUse1, &vllm_ascend::npu_fused_gdn_gating);
 }
 #endif
+
+namespace {
+TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Functionalize, ops)
+{
+    ops.impl("npu_adn_reshape_and_cache_nz_inplace",
+             TORCH_FN(vllm_ascend::functionalization::npu_adn_reshape_and_cache_nz_inplace));
+}
+}  // namespace

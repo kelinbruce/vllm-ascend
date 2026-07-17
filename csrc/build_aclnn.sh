@@ -82,6 +82,14 @@ if [[ "$SOC_VERSION" =~ ^ascend310 ]]; then
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
+        "adn_expand"
+        "adn_rejection_greedy_sampling"
+        "adn_rejection_random_sampling"
+        "adn_sample_recovered_token"
+        "adn_fused_infer_attention"
+        "adn_reshape_and_cache_nz"
+        "adn_quant_matmul_dequant"
+        "adn_rms_norm"
         "causal_conv1d_v310"
         "recurrent_gated_delta_rule_v310"
         "chunk_fwd_o"
@@ -96,6 +104,11 @@ elif [[ "$SOC_VERSION" =~ ^ascend910b ]]; then
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
+        "adn_expand"
+        "adn_rejection_greedy_sampling"
+        "adn_rejection_random_sampling"
+        "adn_sample_recovered_token"
+        "adn_rms_norm"
         "scatter_nd_update_v2"
         "moe_grouped_matmul"
         "grouped_matmul_swiglu_quant_weight_nz_tensor_list"
@@ -147,6 +160,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
+        "adn_rms_norm"
         "scatter_nd_update_v2"
         "grouped_matmul_swiglu_quant_weight_nz_tensor_list"
         "lightning_indexer"
