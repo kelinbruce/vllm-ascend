@@ -25,6 +25,7 @@
 #include "register/op_def_registry.h"
 #include "tiling/tiling_api.h"
 #include "tiling/tiling_base.h"
+#include "tiling_base/error_log.h"
 #include "adn_rms_norm_tiling.h"
 
 namespace optiling {

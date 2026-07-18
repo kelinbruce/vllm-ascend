@@ -126,9 +126,10 @@ inline at::Tensor npu_adn_quant_matmul_dequant(
         {x.sym_size(0), c10::SymInt(n)}, x.options());
     char* quant_mode_ptr =
         const_cast<char*>(quant_mode_string.c_str());
+    bool transpose_weight = true;
     EXEC_NPU_CMD(aclnnAdnQuantMatmulDequant, x, quantized_weight,
                  weight_scale, bias, x_scale, x_offset, smooth_scale,
-                 quant_mode_ptr, true, result);
+                 quant_mode_ptr, transpose_weight, result);
     return result;
 }
 

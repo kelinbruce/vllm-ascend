@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "log/ops_log.h"
+#include "error/ops_error.h"
 #include "register/op_impl_registry.h"
 
 namespace ops {
