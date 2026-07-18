@@ -116,7 +116,6 @@ target_include_directories(
   ${CMAKE_CURRENT_SOURCE_DIR}/csrc
 )
 
-
 # Detect aclrtMemcpyBatchAsync availability (CANN 8.5+)
 # Can be overridden via VLLM_ASCEND_ENABLE_BATCH_MEMCPY env var (registered
 # in vllm_ascend/envs.py, forwarded by setup.py as a CMake variable):

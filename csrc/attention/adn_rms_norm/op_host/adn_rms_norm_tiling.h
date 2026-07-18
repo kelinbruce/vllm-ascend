@@ -23,7 +23,6 @@
 
 #include "register/tilingdata_base.h"
 #include "tiling/platform/platform_ascendc.h"
-#include "error/ops_error.h"
 
 namespace optiling {
 BEGIN_TILING_DATA_DEF(AdnRMSNormTilingData)

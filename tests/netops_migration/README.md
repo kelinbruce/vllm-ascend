@@ -173,3 +173,57 @@ The attention, cache, quantization, and RMSNorm migrations have no enabled
 runtime selector in this change. Their rollback therefore consists only of
 removing the relevant packaging-list entry; current vLLM Ascend call sites
 continue to use their pre-migration implementations.
+
+## Ascend 310P build-integration bring-up
+
+The following sequence checks the migrated operators through OPP compilation,
+the `vllm_ascend_C` extension build, editable installation, extension loading,
+Dispatcher registration, and one real RMSNorm ACLNN invocation. It is a focused
+build-integration smoke, not a full accuracy, performance, ACLGraph, or model
+qualification run.
+
+Start from a clean checkout of the exact candidate commit. If a previous OPP
+configure was interrupted or partially removed, delete the complete managed
+build directory before running the script again:
+
+```bash
+NETOPS_REPO_ROOT=$(git rev-parse --show-toplevel)
+test -f "$NETOPS_REPO_ROOT/csrc/build_aclnn.sh"
+rm -rf -- "$NETOPS_REPO_ROOT/csrc/build"
+
+bash "$NETOPS_REPO_ROOT/csrc/build_aclnn.sh" \
+  "$NETOPS_REPO_ROOT" \
+  ascend310p3
+```
+
+Do not delete only `csrc/build/CMakeFiles`; a retained `build.ninja` still
+references generated files below that directory and leaves the build tree
+inconsistent. The complete `csrc/build` directory is generated and safe to
+recreate after the guard above verifies the repository root.
+
+Build and install the package in editable mode with the same target SoC:
+
+```bash
+cd "$NETOPS_REPO_ROOT"
+export SOC_VERSION=ascend310p3
+python -m pip install -v -e . --no-build-isolation
+```
+
+The extension is a package submodule. Load it as
+`vllm_ascend.vllm_ascend_C`, not as the top-level module `vllm_ascend_C`:
+
+```bash
+python -c 'import vllm_ascend.vllm_ascend_C; print("extension import: OK")'
+```
+
+Run the Dispatcher and RMSNorm hardware smoke from the repository root:
+
+```bash
+python -m pytest -q \
+  tests/e2e/nightly/310p/single_node/ops/singlecard_ops/test_netops_bringup.py
+```
+
+Record `git rev-parse HEAD` with the test result. A candidate may be pushed to
+the fork branch for bring-up, but the OpenSpec change is complete only after
+the clean-build evidence identifies the exact validated commit SHA. Do not
+force-push a different commit over a SHA that is being validated.

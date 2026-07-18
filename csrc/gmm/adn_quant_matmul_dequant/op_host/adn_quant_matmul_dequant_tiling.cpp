@@ -22,6 +22,7 @@
 #include <cmath>
 #include <limits>
 #include <vector>
+#include "log/ops_log.h"
 #include "tiling/tiling_api.h"
 #include "tiling/tiling_base.h"
 #include "platform/platform_infos_def.h"

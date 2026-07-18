@@ -7,6 +7,8 @@
  * \brief
  */
 
+#include <cstdint>
+#include <limits>
 #include <sstream>
 #include "error/ops_error.h"
 #include "tiling/tiling_base.h"
@@ -39,8 +41,15 @@ ge::graphStatus AdnRejectionRandomSamplingTiling::GetShapeAttrsInfo()
                OPS_LOG_E(context_->GetNodeName(), "cu_num_draft_tokens shape is nullptr"),
                return ge::GRAPH_FAILED);
 
-    // 2. Extract Batch Size
-    batchSize_ = static_cast<uint32_t>(cuNumDraftInfo_.shape->GetStorageShape().GetDim(0));
+    const auto& storageShape = cuNumDraftInfo_.shape->GetStorageShape();
+    OPS_ERR_IF(storageShape.GetDimNum() != 1,
+               OPS_LOG_E(context_->GetNodeName(), "cu_num_draft_tokens must be rank 1"),
+               return ge::GRAPH_FAILED);
+    const int64_t batchSize = storageShape.GetDim(0);
+    OPS_ERR_IF(batchSize <= 0 || batchSize > std::numeric_limits<uint32_t>::max(),
+               OPS_LOG_E(context_->GetNodeName(), "Invalid batch size: %ld", batchSize),
+               return ge::GRAPH_FAILED);
+    batchSize_ = static_cast<uint32_t>(batchSize);
 
     // 3. Check Optional Input (draft_probs)
     draftProbsInfo_.desc = context_->GetOptionalInputDesc(IDX_DRAFT_PROBS);
@@ -57,17 +66,21 @@ ge::graphStatus AdnRejectionRandomSamplingTiling::GetShapeAttrsInfo()
     OPS_ERR_IF(attrs == nullptr, OPS_LOG_E(context_->GetNodeName(), "Attrs is nullptr"),
                return ge::GRAPH_FAILED);
 
-    const int32_t *alignedLenPtr = attrs->GetAttrPointer<int32_t>(ATTR_IDX_ALIGNED_LEN);
+    const int64_t* alignedLenPtr = attrs->GetAttrPointer<int64_t>(ATTR_IDX_ALIGNED_LEN);
     OPS_ERR_IF(alignedLenPtr == nullptr, OPS_LOG_E(context_->GetNodeName(), "Attr aligned_len missing"),
                return ge::GRAPH_FAILED);
+    OPS_ERR_IF(*alignedLenPtr <= 0 || *alignedLenPtr > std::numeric_limits<int32_t>::max(),
+               OPS_LOG_E(context_->GetNodeName(), "Invalid aligned_len: %ld", *alignedLenPtr),
+               return ge::GRAPH_FAILED);
+    alignedLen_ = static_cast<int32_t>(*alignedLenPtr);
 
-    alignedLen_ = *alignedLenPtr;
-
-    const int32_t *vocabSizePtr = attrs->GetAttrPointer<int32_t>(ATTR_IDX_VOCAB_SIZE);
+    const int64_t* vocabSizePtr = attrs->GetAttrPointer<int64_t>(ATTR_IDX_VOCAB_SIZE);
     OPS_ERR_IF(vocabSizePtr == nullptr, OPS_LOG_E(context_->GetNodeName(), "Attr vocab_size missing"),
                return ge::GRAPH_FAILED);
-
-    vocabSize_ = *vocabSizePtr;
+    OPS_ERR_IF(*vocabSizePtr <= 0 || *vocabSizePtr > std::numeric_limits<int32_t>::max(),
+               OPS_LOG_E(context_->GetNodeName(), "Invalid vocab_size: %ld", *vocabSizePtr),
+               return ge::GRAPH_FAILED);
+    vocabSize_ = static_cast<int32_t>(*vocabSizePtr);
 
     return ge::GRAPH_SUCCESS;
 }

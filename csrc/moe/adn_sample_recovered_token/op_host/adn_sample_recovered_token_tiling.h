@@ -73,7 +73,7 @@ private:
     uint32_t batchSize_ = 0;
     uint32_t coreNum_ = 1;
     uint64_t ubSize_ = 0;
-    uint32_t maxSpecLen_ = 0;
+    int32_t maxSpecLen_ = 0;
     bool noDraftProbs_ = false;
 
     AdnSampleRecoveredTokenTilingData tilingData_;

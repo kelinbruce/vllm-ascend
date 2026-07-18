@@ -7,6 +7,8 @@
  * \brief Tiling implementation for AdnSampleRecoveredToken
  */
 
+#include <cstdint>
+#include <limits>
 #include "error/ops_error.h"
 #include "tiling/tiling_base.h"
 #include "adn_sample_recovered_token_tiling.h"
@@ -89,8 +91,9 @@ ge::graphStatus AdnSampleRecoveredTokenTiling::SetupBestVocabBlockLen()
         }
         bestBlockLen -= ALIGN_NUM;
     }
-    OPS_ERR_IF(bestBlockLen > vocabSize_,
-               OPS_LOG_E(context_->GetNodeName(), "Vocab size is too small, and the tiling block size is larger that the vocab size!"),
+    OPS_ERR_IF(bestBlockLen > static_cast<uint32_t>(vocabSize_),
+               OPS_LOG_E(context_->GetNodeName(),
+                         "The tiling block size exceeds vocab_size"),
                return ge::GRAPH_FAILED);
     tilingData_.set_vocab_block_len(bestBlockLen);
 
@@ -123,9 +126,15 @@ ge::graphStatus AdnSampleRecoveredTokenTiling::GetShapeAttrsInfo()
                OPS_LOG_E(context_->GetNodeName(), "cu_num_draft_tokens shape is nullptr"),
                return ge::GRAPH_FAILED);
 
-    // Assuming shape is [batch_size] or [batch_size + 1] depending on implementation,
-    // but based on Triton 'req_idx', dim 0 usually represents batch count.
-    batchSize_ = static_cast<uint32_t>(cuNumDraftShape_->GetStorageShape().GetDim(0));
+    const auto& storageShape = cuNumDraftShape_->GetStorageShape();
+    OPS_ERR_IF(storageShape.GetDimNum() != 1,
+               OPS_LOG_E(context_->GetNodeName(), "cu_num_draft_tokens must be rank 1"),
+               return ge::GRAPH_FAILED);
+    const int64_t batchSize = storageShape.GetDim(0);
+    OPS_ERR_IF(batchSize <= 0 || batchSize > std::numeric_limits<uint32_t>::max(),
+               OPS_LOG_E(context_->GetNodeName(), "Invalid batch size: %ld", batchSize),
+               return ge::GRAPH_FAILED);
+    batchSize_ = static_cast<uint32_t>(batchSize);
 
     // 2. Check Optional Input (draft_probs)
     // If tensor pointer is null, input is missing
@@ -140,13 +149,23 @@ ge::graphStatus AdnSampleRecoveredTokenTiling::GetShapeAttrsInfo()
     const auto attrs = context_->GetAttrs();
     OPS_ERR_IF(attrs == nullptr, OPS_LOG_E(context_->GetNodeName(), "Attrs is nullptr"), return ge::GRAPH_FAILED);
 
-    const int32_t *vocabSizePtr = attrs->GetAttrPointer<int32_t>(ATTR_IDX_VOCAB_SIZE);
-    OPS_ERR_IF(vocabSizePtr == nullptr, OPS_LOG_E(context_->GetNodeName(), "Attr vocab_size missing"), return ge::GRAPH_FAILED);
-    vocabSize_ = *vocabSizePtr;
+    const int64_t* vocabSizePtr = attrs->GetAttrPointer<int64_t>(ATTR_IDX_VOCAB_SIZE);
+    OPS_ERR_IF(vocabSizePtr == nullptr,
+               OPS_LOG_E(context_->GetNodeName(), "Attr vocab_size missing"),
+               return ge::GRAPH_FAILED);
+    OPS_ERR_IF(*vocabSizePtr <= 0 || *vocabSizePtr > std::numeric_limits<int32_t>::max(),
+               OPS_LOG_E(context_->GetNodeName(), "Invalid vocab_size: %ld", *vocabSizePtr),
+               return ge::GRAPH_FAILED);
+    vocabSize_ = static_cast<int32_t>(*vocabSizePtr);
 
-    const int32_t *maxSpecLenPtr = attrs->GetAttrPointer<int32_t>(ATTR_IDX_MAX_SPEC_LEN);
-    OPS_ERR_IF(maxSpecLenPtr == nullptr, OPS_LOG_E(context_->GetNodeName(), "Attr max_spec_len is missing"), return ge::GRAPH_FAILED);
-    maxSpecLen_ = *maxSpecLenPtr;
+    const int64_t* maxSpecLenPtr = attrs->GetAttrPointer<int64_t>(ATTR_IDX_MAX_SPEC_LEN);
+    OPS_ERR_IF(maxSpecLenPtr == nullptr,
+               OPS_LOG_E(context_->GetNodeName(), "Attr max_spec_len is missing"),
+               return ge::GRAPH_FAILED);
+    OPS_ERR_IF(*maxSpecLenPtr <= 0 || *maxSpecLenPtr > std::numeric_limits<int32_t>::max(),
+               OPS_LOG_E(context_->GetNodeName(), "Invalid max_spec_len: %ld", *maxSpecLenPtr),
+               return ge::GRAPH_FAILED);
+    maxSpecLen_ = static_cast<int32_t>(*maxSpecLenPtr);
 
     return ge::GRAPH_SUCCESS;
 }
@@ -183,7 +202,11 @@ ge::graphStatus AdnSampleRecoveredTokenTiling::PostTiling()
     tilingData_.SaveToBuffer(context_->GetRawTilingData()->GetData(), context_->GetRawTilingData()->GetCapacity());
     context_->GetRawTilingData()->SetDataSize(tilingData_.GetDataSize());
 
-    context_->SetBlockDim(batchSize_ * maxSpecLen_);
+    const uint64_t blockDim = static_cast<uint64_t>(batchSize_) * static_cast<uint64_t>(maxSpecLen_);
+    OPS_ERR_IF(blockDim == 0 || blockDim > std::numeric_limits<uint32_t>::max(),
+               OPS_LOG_E(context_->GetNodeName(), "Invalid block dimension: %lu", blockDim),
+               return ge::GRAPH_FAILED);
+    context_->SetBlockDim(static_cast<uint32_t>(blockDim));
 
     // Set default tiling Key
     context_->SetTilingKey(0);
