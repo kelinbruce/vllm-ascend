@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "questions": 216,
+  "types": {
+    "noul": 72,
+    "choice": 72,
+    "score": 72
+  },
+  "purpose": "synthetic engineering parity; no ground-truth accuracy or calibration claim",
+  "reference_outputs": "not_run",
+  "real_weight_validation": "not_run",
+  "sha256": {
+    "parity.jsonl": "e622d91d0ce4ee70be0aa5c7027acca55d88d00467860138ac5633a173f207fc",
+    "boundaries.jsonl": "42e7a3e24f9f7f4af38b0b015912ff1b9cb5c7527f0eb3bd8edfeb959fa3785a"
+  }
+}
