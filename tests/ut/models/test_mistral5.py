@@ -18,9 +18,10 @@ from vllm_ascend.models.mistral5.ops import (
     combine_tokens,
     copy_expert_shard,
     dequantize_expert_shard,
+    read_gdp_states,
     route_tokens,
     routed_clamped_relu2,
-    write_decode_states,
+    write_gdp_states,
 )
 
 
@@ -330,6 +331,33 @@ class TestMistral5Nano(unittest.TestCase):
         torch.testing.assert_close(chunked, tokenwise)
         torch.testing.assert_close((conv[0], state[0]), (conv[1], state[1]))
 
+    def test_read_gdp_states_gathers_only_requested_pages(self):
+        def gather(cache, packed, indices, starts, packed_indices, *, write_back):
+            self.assertFalse(write_back)
+            self.assertTrue(packed.is_contiguous())
+            self.assertEqual(len(packed), len(indices) + 1)
+            self.assertEqual(packed_indices.dtype, torch.int32)
+            active = (indices >= 0) & (indices < len(cache)) & (starts[1:] > starts[:-1])
+            packed[:-1].copy_(cache[indices.masked_fill(~active, 0)])
+
+        slots = torch.tensor([4, 1, 2, 3])
+        # One decode token, a multi-token prefill and two padded requests.
+        offsets = torch.tensor([0, 1, 6, 6, 6], dtype=torch.int32)
+        pages = torch.arange(5 * 48, dtype=torch.float32).view(5, 48)
+        conv_rows = pages.bfloat16()[:, :15]
+        state_cache = pages[:, 16:40].view(5, 2, 3, 4)
+        for conv_cache in (conv_rows.view(5, 3, 5).transpose(1, 2), conv_rows.view(5, 5, 3)):
+            with patch("vllm_ascend.models.mistral5.ops.copy_conv_state", gather):
+                history, state = read_gdp_states(conv_cache, state_cache, slots, offsets)
+            torch.testing.assert_close(history[:2], conv_cache[[4, 1]])
+            torch.testing.assert_close(state[:2], state_cache[[4, 1]])
+            self.assertEqual(history.shape, (4, 5, 3))
+            self.assertEqual(state.shape, (4, 2, 3, 4))
+            history.zero_()
+            state.zero_()
+            torch.testing.assert_close(pages, torch.arange(5 * 48, dtype=torch.float32).view(5, 48))
+            torch.testing.assert_close(conv_rows, pages.bfloat16()[:, :15])
+
     def test_decode_writeback_skips_null_and_empty_rows(self):
         def copy_rows(cache, packed, indices, starts, packed_indices, *, write_back):
             self.assertTrue(write_back)
@@ -345,7 +373,7 @@ class TestMistral5Nano(unittest.TestCase):
         pages = torch.full((4, 28), -1.0)
         state_cache = pages[:, :24].view_as(state)
         with patch("vllm_ascend.models.mistral5.ops.copy_conv_state", copy_rows):
-            write_decode_states(conv_cache, state_cache, history, state, slots, offsets)
+            write_gdp_states(conv_cache, state_cache, history, state, slots, offsets)
         for cache, updates in ((conv_cache, history), (state_cache, state)):
             torch.testing.assert_close(cache[[2, 1]], updates[[0, 2]])
             self.assertTrue((cache[[0, 3]] == -1).all())

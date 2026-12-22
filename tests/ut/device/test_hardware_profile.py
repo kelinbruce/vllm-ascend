@@ -62,6 +62,7 @@ _EXPECTED_CAPABILITIES = {
     | {
         HardwareCapability.CANN_MEGAMOE,
         HardwareCapability.NANO_SOFTWARE_INDEX_ROUNDING,
+        HardwareCapability.NANO_PACKED_GDP_STATE,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
         HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,

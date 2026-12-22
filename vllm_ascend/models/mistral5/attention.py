@@ -10,10 +10,11 @@ from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLine
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 
 from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 
 from .gdp_metadata import NanoGDPBackend
-from .ops import batch_causal_conv, gdp_decode, write_decode_states
+from .ops import batch_causal_conv, gdp_decode, read_gdp_states, write_gdp_states
 from .sparse import NanoIndexer, NanoSparseAttention, NanoSparseBackend, sparse_mqa
 from .upstream import gdp
 
@@ -114,8 +115,16 @@ class NanoGDP(gdp.MistralGDPAttention):
 
         conv_cache, weight = self._conv_state_and_weight()
         state_cache = self.kv_cache[1]
-        history = conv_cache.index_select(0, slots)
-        state = state_cache.index_select(0, slots)
+        # On A2, indexing a strided hybrid cache can copy the entire pool for
+        # every layer. Gather and scatter just the rows owned by this batch.
+        pack_states = conv_cache.device.type == "npu" and get_current_hardware_profile().supports(
+            HardwareCapability.NANO_PACKED_GDP_STATE
+        )
+        if pack_states:
+            history, state = read_gdp_states(conv_cache, state_cache, slots, offsets)
+        else:
+            history = conv_cache.index_select(0, slots)
+            state = state_cache.index_select(0, slots)
         # Recycled slots can contain a previous request, even for one-token prompts.
         fresh = positions.index_select(0, offsets[:-1].long()) == 0
         history.masked_fill_(fresh[:, None, None], 0)
@@ -142,11 +151,11 @@ class NanoGDP(gdp.MistralGDPAttention):
                 prefill.step_chunks,
             )
         # Use the same masked stores during graph warmup, which runs in eager mode.
-        if (
+        if pack_states or (
             not metadata.num_prefills
             and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
         ):
-            write_decode_states(conv_cache, state_cache, history, state, slots, offsets)
+            write_gdp_states(conv_cache, state_cache, history, state, slots, offsets)
         else:
             conv_cache.index_copy_(0, slots, history)
             state_cache.index_copy_(0, slots, state)

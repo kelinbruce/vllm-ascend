@@ -57,8 +57,23 @@ def gdp_decode(q, k, v, log_decay, beta, state):
     return output.to(q.dtype), state
 
 
-def write_decode_states(conv_cache, state_cache, history, state, slots, offsets):
-    """Skip zero-length graph rows and the null blocks used during capture."""
+def read_gdp_states(conv_cache, state_cache, slots, offsets):
+    """Read only active request pages, without materializing the full strided caches."""
+    n = slots.numel()
+    # copy_conv_state packs [slot, row, channel]. Its index output uses the
+    # extra row as a sentinel for padding. GDP consumes the request rows directly.
+    indices = torch.empty_like(slots, dtype=torch.int32)
+    conv = conv_cache.transpose(1, 2)
+    history = conv.new_empty((n + 1, *conv.shape[1:]))
+    copy_conv_state(conv, history, slots, offsets, indices, write_back=False)
+    recurrent = state_cache.view(*state_cache.shape[:2], -1)
+    state = recurrent.new_empty((n + 1, *recurrent.shape[1:]))
+    copy_conv_state(recurrent, state, slots, offsets, indices, write_back=False)
+    return history[:n].transpose(1, 2), state[:n].view(n, *state_cache.shape[1:])
+
+
+def write_gdp_states(conv_cache, state_cache, history, state, slots, offsets):
+    """Scatter prefill and decode updates, skipping padding and the null block."""
     destinations = slots.masked_fill(slots == NULL_BLOCK_ID, PAD_SLOT_ID)
     # The kernel copies [request, row, channel] tiles into strided cache pages.
     # Writeback only reads the request rows and ignores packed_indices.
