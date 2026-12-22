@@ -10,13 +10,14 @@ from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_pa
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
 from vllm.model_executor.models.utils import AutoWeightsLoader, make_layers, maybe_prefix
 from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type: ignore[import-not-found]
-from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignore[import-not-found]
-from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
 
+from . import upstream
 from .attention import NanoGDP, NanoMQA
 from .moe import NanoExperts, NanoFFN
 from .ops import copy_expert_shard, dequantize_expert_shard
 from .sparse import validate_sparse_operators
+from .upstream import model as mistral5
+from .upstream import moe
 
 _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
 
@@ -64,7 +65,7 @@ class NanoMoE(moe.MistralLatentMoE):
         )
 
 
-class NanoBlock(mistral5.Mistral5DecoderLayer):
+class NanoBlock(upstream.DecoderLayer):
     def __init__(self, vllm_config, spec, prefix, layer_idx, sparse):
         nn.Module.__init__(self)
         self.layer_idx = layer_idx
@@ -95,7 +96,7 @@ class NanoBlock(mistral5.Mistral5DecoderLayer):
                 )
 
 
-class NanoModel(mistral5.Mistral5Model):
+class NanoModel(upstream.Model):
     """Construct local layers without changing any vLLM module globals."""
 
     def __init__(self, vllm_config, prefix):
@@ -104,7 +105,7 @@ class NanoModel(mistral5.Mistral5Model):
         self.config = config = vllm_config.model_config.hf_text_config
         spec_config = copy(config)
         spec_config.index_topk = config.nano_topk
-        self.layer_specs = mistral5.get_mistral5_layer_specs(spec_config)
+        self.layer_specs = upstream.get_layer_specs(spec_config)
         self.sparse = vllm_config.model_config.max_model_len > config.nano_topk
         if self.sparse:
             validate_sparse_operators()
@@ -131,7 +132,7 @@ class NanoModel(mistral5.Mistral5Model):
         )
 
 
-class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
+class AscendMistral5NanoForCausalLM(upstream.ForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
         nn.Module.__init__(self)
         self.config = config = vllm_config.model_config.hf_text_config
@@ -176,7 +177,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
             nonlocal pending_bytes
             seen = set()
             for raw_name, tensor in weights:
-                name = mistral5.map_mistral5_weight_name(raw_name, blocks)
+                name = upstream.map_weight_name(raw_name, blocks)
                 if (
                     name is None
                     or (".indexer." in name and not self.model.sparse)

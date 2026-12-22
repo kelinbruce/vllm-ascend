@@ -1191,12 +1191,16 @@ def _validate_model_config(model_config: ModelConfig) -> None:
     config = model_config.hf_text_config
     nano_topk = getattr(config, "nano_topk", None)
     if (
-        getattr(config, "model_type", None) == "mistral5"
+        getattr(config, "model_type", None) in ("mistral5", "mistral_large5")
         and nano_topk is not None
         and model_config.max_model_len > nano_topk
-        and not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
     ):
-        raise ValueError("Sparse Mistral 5 Nano is currently supported only on Ascend 950 (A5).")
+        profile = get_current_hardware_profile()
+        if not (
+            profile.supports(HardwareCapability.FP8_ATTENTION)
+            or profile.supports(HardwareCapability.NANO_SOFTWARE_INDEX_ROUNDING)
+        ):
+            raise ValueError("Sparse Mistral 5 Nano requires native or emulated E4M3 index rounding.")
 
 
 def _normalize_mistral_large4_kv_cache_dtype(vllm_config: VllmConfig) -> None:

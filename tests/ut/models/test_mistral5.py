@@ -9,6 +9,8 @@ import torch.nn.functional as F
 from vllm import ModelRegistry
 from vllm.config import CacheConfig, CompilationConfig, CompilationMode, CUDAGraphMode, ParallelConfig
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.mistral5.config import Mistral5NanoConfig
 from vllm_ascend.models.mistral5.gdp_metadata import NanoGDPMetadataBuilder
 from vllm_ascend.models.mistral5.ops import (
@@ -24,7 +26,7 @@ from vllm_ascend.models.mistral5.ops import (
 
 class TestMistral5Nano(unittest.TestCase):
     def _import_nano(self, module):
-        if "Mistral5ForCausalLM" not in ModelRegistry.get_supported_archs():
+        if not {"Mistral5ForCausalLM", "MistralLarge5ForCausalLM"}.intersection(ModelRegistry.get_supported_archs()):
             self.skipTest("requires vLLM's Mistral 5 implementation")
         return import_module(f"vllm_ascend.models.mistral5.{module}")
 
@@ -34,6 +36,47 @@ class TestMistral5Nano(unittest.TestCase):
         x = torch.tensor([[448.0, 1.0625, -1.125], [449.0, -0.5, 32.0], [0.0, 0.0, 0.0]])
         expected = torch.tensor([[448.0, 1.0, -1.125], [448.0, -0.5, 32.0], [0.0, 0.0, 0.0]])
         torch.testing.assert_close(sparse.round_index(x, 1e-10).float(), expected)
+
+    def test_indexer_software_rounding_matches_native_e4m3(self):
+        sparse = self._import_nano("sparse")
+        x = torch.randn(32, 4, 128, generator=torch.Generator().manual_seed(127)).bfloat16()
+        x[0].zero_()
+        x[2, 0, :3] = torch.tensor([450, 2**-9, -3 * 2**-9])
+        x[1, 0, :8] = torch.tensor([448, 2**-10, 3 * 2**-10, -1.0625, 1.1875, -432, 400, -(2**-6)])
+        with patch.object(
+            sparse, "get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A5)
+        ):
+            reference = sparse.round_index(x, 1e-10)
+        with (
+            patch.object(
+                sparse, "get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A2)
+            ),
+            patch.object(torch, "float8_e4m3fn", object()),
+        ):
+            actual = sparse.round_index(x, 1e-10)
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+    def test_sparse_platform_gate(self):
+        from vllm_ascend import platform
+
+        for name in ("mistral5", "mistral_large5"):
+            for device in (AscendDeviceType.A2, AscendDeviceType.A5, AscendDeviceType.A3):
+                with (
+                    self.subTest(model_type=name, device=device),
+                    patch.object(platform, "get_current_hardware_profile", return_value=get_hardware_profile(device)),
+                ):
+                    config = SimpleNamespace(
+                        architecture="PixtralForConditionalGeneration",
+                        hf_text_config=SimpleNamespace(model_type=name, nano_topk=2048),
+                        max_model_len=2048,
+                    )
+                    platform._validate_model_config(config)
+                    config.max_model_len += 1
+                    if device == AscendDeviceType.A3:
+                        with self.assertRaisesRegex(ValueError, "Sparse Mistral 5"):
+                            platform._validate_model_config(config)
+                    else:
+                        platform._validate_model_config(config)
 
     def test_sparse_mqa_runtime_pages(self):
         sparse = self._import_nano("sparse")
@@ -98,14 +141,19 @@ class TestMistral5Nano(unittest.TestCase):
         model = self._import_nano("model")
         for local, parent in (
             (model.NanoMoE, model.moe.MistralLatentMoE),
-            (model.NanoBlock, model.mistral5.Mistral5DecoderLayer),
-            (model.NanoModel, model.mistral5.Mistral5Model),
-            (model.AscendMistral5NanoForCausalLM, model.mistral5.Mistral5ForCausalLM),
+            (model.NanoBlock, model.upstream.DecoderLayer),
+            (model.NanoModel, model.upstream.Model),
+            (model.AscendMistral5NanoForCausalLM, model.upstream.ForCausalLM),
         ):
             self.assertIs(local.forward, parent.forward)
 
     def test_sparse_mqa_context_limit(self):
-        quant = {"quant_method": "mistral5", "mxfp8_linears": True}
+        for method in ("mistral5", "mistral_large5"):
+            with self.subTest(method=method):
+                self._check_context_limit(method)
+
+    def _check_context_limit(self, method):
+        quant = {"quant_method": method, "mxfp8_linears": True}
         text = SimpleNamespace(
             hidden_size=3072,
             moe_latent_size=768,

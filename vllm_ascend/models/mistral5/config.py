@@ -18,7 +18,7 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         if model_config.quantization or model_config.quantization_config:
             raise ValueError("Nano loads the original MXFP4 experts into BF16. Omit --quantization.")
         quant = model_config.model_arch_config.quantization_config
-        if quant and quant.get("quant_method") != "mistral5":
+        if quant and quant.get("quant_method") not in ("mistral5", "mistral_large5"):
             raise ValueError("Nano requires the original Mistral 5 MXFP4 checkpoint")
 
         if config.index_topk != 2048 or model_config.max_model_len > 1_048_576:
@@ -77,8 +77,8 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         # vLLM runs the shared hybrid cache hook after this model-specific hook.
 
 
-def register_mistral5_config():
+def register_mistral5_config(family):
     from vllm.model_executor.models.config import register_model_config
 
     for task in ("CausalLM", "ConditionalGeneration"):
-        register_model_config(f"Mistral5For{task}", Mistral5NanoConfig)
+        register_model_config(f"{family}For{task}", Mistral5NanoConfig)
