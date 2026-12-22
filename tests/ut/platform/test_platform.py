@@ -426,6 +426,45 @@ def test_platform_rejects_unsupported_diffusion_gemma_config(pcp_size, lmhead_tp
         NPUPlatform.check_and_update_config(config)
 
 
+@pytest.mark.parametrize(
+    ("device_type", "max_model_len", "error"),
+    [
+        (AscendDeviceType.A5, 2048, None),
+        (AscendDeviceType.A5, 2049, None),
+        (AscendDeviceType.A3, 2048, None),
+        (AscendDeviceType.A3, 2049, "only on Ascend 950"),
+        (AscendDeviceType.A6, 2048, None),
+        (AscendDeviceType.A6, 2049, "only on Ascend 950"),
+    ],
+)
+def test_validate_model_config_nano_sparse_hardware(device_type, max_model_len, error):
+    config = SimpleNamespace(
+        architecture="Mistral5ForCausalLM",
+        hf_text_config=SimpleNamespace(model_type="mistral5", nano_topk=2048),
+        max_model_len=max_model_len,
+    )
+    with patch("vllm_ascend.device.device_config.get_ascend_device_type", return_value=device_type):
+        if error:
+            with pytest.raises(ValueError, match=error):
+                platform._validate_model_config(config)
+        else:
+            platform._validate_model_config(config)
+
+
+@pytest.mark.parametrize("architecture", ["Mistral5ForCausalLM", "OtherForCausalLM"])
+def test_validate_model_config_nano_missing_topk(architecture):
+    config = SimpleNamespace(
+        architecture=architecture,
+        hf_text_config=SimpleNamespace(model_type="mistral5", index_topk=2048),
+        max_model_len=2049,
+    )
+    if architecture == "Mistral5ForCausalLM":
+        with pytest.raises(ValueError, match="requires nano_topk from its model config hook"):
+            platform._validate_model_config(config)
+    else:
+        platform._validate_model_config(config)
+
+
 def test_validate_model_config_accepts_supported_diffusion_gemma():
     from transformers import DiffusionGemmaConfig
 
