@@ -32,6 +32,8 @@ def register_model():
         from .mistral5.config import register_mistral5_config
 
         register_mistral5_config(family)
+        if f"{family}MTP" in supported:
+            ModelRegistry.register_model(f"{family}MTP", "vllm_ascend.models.mistral5.mtp:AscendMistral5NanoMTP")
         # The upstream Pixtral wrapper resolves its text decoder through ModelRegistry.
         ModelRegistry.register_model(architecture, "vllm_ascend.models.mistral5.model:AscendMistral5NanoForCausalLM")
         break

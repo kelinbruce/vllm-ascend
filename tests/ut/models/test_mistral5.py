@@ -309,12 +309,15 @@ class TestMistral5Nano(unittest.TestCase):
             o_norm=lambda x, _: x,
             o_proj=lambda x: (x, None),
         )
+        layer.num_spec = 0
+        layer._regular = attention.NanoGDP._regular.__get__(layer)
         layer._prefill = attention.NanoGDP._prefill.__get__(layer)
 
         def run(start, end, slot):
             decode = int(end - start == 1)
             meta = SimpleNamespace(
                 num_decodes=decode,
+                num_spec_decodes=0,
                 num_decode_tokens=decode,
                 num_prefills=1 - decode,
                 num_actual_tokens=end - start,
@@ -330,6 +333,147 @@ class TestMistral5Nano(unittest.TestCase):
         tokenwise = torch.cat([run(i, i + 1, 1) for i in range(23)])
         torch.testing.assert_close(chunked, tokenwise)
         torch.testing.assert_close((conv[0], state[0]), (conv[1], state[1]))
+
+    def test_mtp_windows_commit_only_the_accepted_prefix(self):
+        attention = self._import_nano("attention")
+        layer = SimpleNamespace(
+            q_dim=2,
+            k_dim=6,
+            v_dim=3,
+            tp_size=1,
+            local_k_heads=1,
+            local_v_heads=1,
+            num_householder=3,
+            head_k_dim=2,
+            head_v_dim=1,
+        )
+        layer._split_qkv = attention.NanoGDP._split_qkv.__get__(layer)
+        rng = torch.Generator().manual_seed(13)
+        weight = torch.randn(11, 4, generator=rng)
+
+        def read(conv, state, slots, offsets):
+            return conv[slots], state[slots]
+
+        def store(conv, state, hist, updated, slots, offsets):
+            valid = slots > 0
+            conv[slots[valid]] = hist[valid]
+            state[slots[valid]] = updated[valid]
+
+        with patch.object(attention, "read_gdp_states", read), patch.object(attention, "write_gdp_states", store):
+            for width, lengths in [(2, [2, 2]), (3, [1, 3, 0]), (4, [2, 4, 3])]:
+                slots = torch.arange(1, 1 + len(lengths) * width).view(-1, width).int()
+                starts = torch.tensor([0] + lengths).cumsum(0).int()
+                hist = torch.randn(1 + slots.numel(), 11, 3, generator=rng)
+                state = torch.randn(1 + slots.numel(), 1, 1, 2, generator=rng)
+                for accepted in range(1, width + 1):
+                    with self.subTest(width=width, accepted=accepted):
+                        n = sum(lengths)
+                        x = torch.randn(n, 11, generator=rng)
+                        decay = -torch.rand(n, 1, generator=rng)
+                        beta = torch.rand(n, 1, 3, generator=rng)
+                        meta = SimpleNamespace(
+                            spec_state_indices_tensor=slots,
+                            spec_query_start_loc=starts,
+                            num_accepted_tokens=torch.full((len(lengths),), accepted),
+                        )
+                        expected_h, expected_s = hist.clone(), state.clone()
+                        out = []
+                        for row, count in enumerate(lengths):
+                            src = slots[row, accepted - 1]
+                            h = hist[src].unsqueeze(0).clone()
+                            cur = state[src].unsqueeze(0).clone()
+                            for j in range(count):
+                                i = len(out)
+                                v = batch_causal_conv(x[i : i + 1], h, weight, 1, ())
+                                y, cur = attention.gdp_decode(
+                                    *layer._split_qkv(v), decay[i : i + 1], beta[i : i + 1], cur
+                                )
+                                out.append(y)
+                                dest = slots[row, j]
+                                expected_h[dest] = h[0]
+                                expected_s[dest] = cur[0]
+                        actual = attention.NanoGDP._verify_window(layer, meta, (hist, state, weight), x, decay, beta)
+                        torch.testing.assert_close(actual, torch.cat(out))
+                        torch.testing.assert_close(hist, expected_h)
+                        torch.testing.assert_close(state, expected_s)
+
+    def test_mtp_sparse_decode_uses_request_offsets(self):
+        from vllm_ascend.device.device_op import DeviceOperator
+
+        sparse = self._import_nano("sparse")
+        meta = SimpleNamespace(
+            num_actual_tokens=3,
+            num_decodes=2,
+            num_prefills=0,
+            slot_mapping=torch.tensor([1, 2, 128]),
+            block_tables=torch.tensor([[0], [1]], dtype=torch.int32),
+            seq_lens_gpu=torch.tensor([3, 1], dtype=torch.int32),
+            query_start_loc_gpu=torch.tensor([0, 2, 3], dtype=torch.int32),
+        )
+        layer = SimpleNamespace(layer_name="mqa", kv_cache=(torch.empty(2, 128, 640),))
+        context = SimpleNamespace(attn_metadata={"mqa": meta})
+        q = torch.zeros(4, 256)
+        indexer = unittest.mock.Mock(
+            topk=2048, return_value=(torch.zeros(4, 4, 128), torch.zeros(4, 128), torch.zeros(4, 4))
+        )
+        with (
+            patch.object(sparse, "get_forward_context", return_value=context),
+            patch.object(DeviceOperator, "scatter_cache"),
+            patch.object(sparse, "native_attention", return_value=torch.ones(3, 256)) as native,
+        ):
+            out = sparse.sparse_mqa(layer, indexer, q, q, q, q)
+        cu_q, lens = native.call_args.args[-3:-1]
+        torch.testing.assert_close(cu_q, meta.query_start_loc_gpu[1:])
+        torch.testing.assert_close(lens, meta.seq_lens_gpu)
+        torch.testing.assert_close(out[:3], torch.ones_like(q[:3]))
+        torch.testing.assert_close(out[3], torch.zeros_like(q[3]))
+
+    def test_mtp_mixed_prefill_restores_token_order(self):
+        attention = self._import_nano("attention")
+        meta = SimpleNamespace(
+            num_actual_tokens=5,
+            num_prefills=1,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_spec_decodes=1,
+            spec_token_indx=torch.tensor([1, 2]),
+            non_spec_token_indx=torch.tensor([0, 3, 4]),
+        )
+        x = torch.arange(6).float().view(-1, 1)
+        layer = SimpleNamespace(
+            num_spec=1,
+            local_v_heads=1,
+            head_v_dim=1,
+            _metadata=lambda: meta,
+            _project=lambda y, _: (y, y, y, y),
+            kv_cache=(None, None),
+            _conv_state_and_weight=lambda: (x, torch.zeros(1, 4)),
+            _verify_window=lambda m, c, y, d, b: (y + 10).unsqueeze(-1),
+            _regular=lambda m, c, p, y, d, b: (y + p[:, None]).unsqueeze(-1),
+            o_norm=lambda y, g: y + g,
+            o_proj=lambda y: (y, None),
+        )
+        out = attention.NanoGDP.forward(layer, torch.arange(6) + 20, x)
+        torch.testing.assert_close(out.flatten(), torch.tensor([20.0, 12.0, 14.0, 29.0, 32.0, 0.0]))
+
+    def test_mtp_config_rejects_unrelated_proposers_and_excess_depth(self):
+        draft = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="mistral_large5_mtp"))
+        spec = SimpleNamespace(method="mtp", num_speculative_tokens=1, draft_model_config=draft)
+        cfg = SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=True),
+            cache_config=CacheConfig(enable_prefix_caching=False),
+            parallel_config=ParallelConfig(tensor_parallel_size=4, distributed_executor_backend="mp"),
+            speculative_config=spec,
+        )
+        Mistral5NanoConfig.verify_and_update_config(cfg)
+        for method, depth in [("ngram", 1), ("mtp", 0), ("mtp", 4)]:
+            spec.method, spec.num_speculative_tokens = method, depth
+            with self.assertRaisesRegex(ValueError, "sequential MTP"):
+                Mistral5NanoConfig.verify_and_update_config(cfg)
+        spec.num_speculative_tokens = 1
+        draft.hf_text_config.model_type = "other_mtp"
+        with self.assertRaisesRegex(ValueError, "own MTP"):
+            Mistral5NanoConfig.verify_and_update_config(cfg)
 
     def test_read_gdp_states_gathers_only_requested_pages(self):
         def gather(cache, packed, indices, starts, packed_indices, *, write_back):
@@ -403,6 +547,7 @@ class TestMistral5Nano(unittest.TestCase):
         loader.num_moe_layers = loader.num_routed_experts = 1
         loader._packed_weights_mapper = lambda: None
         loader.model = torch.nn.Module()
+        loader.model.sparse = True
         layer = torch.nn.Module()
         loader.model.layers = torch.nn.ModuleList([layer])
         layer.mlp = torch.nn.Module()
@@ -439,6 +584,18 @@ class TestMistral5Nano(unittest.TestCase):
         result = grouped * gains.repeat_interleave(torch.diff(ends, prepend=ends.new_zeros(1)))[:, None]
         expected = x * (scores * gains[ids]).sum(1, keepdim=True)
         torch.testing.assert_close(combine_tokens(result, order, scores), expected)
+
+    def test_route_repeated_high_expert_ids(self):
+        x = torch.arange(8).view(4, 2).float()
+        ids = torch.tensor([[511, 510], [509, 511], [510, 509], [-1, -1]])
+        scores = torch.tensor([[0.25, 0.75], [0.5, 0.5], [1.0, 0.0], [0.0, 0.0]])
+        grouped, order, ends = route_tokens(x, ids, 512)
+        self.assertEqual(ends[-4:].tolist(), [2, 4, 6, 8])
+        sorted_ids = ids.flatten().clamp_min(0)[order]
+        expected_ids = torch.tensor([0, 0, 509, 509, 510, 510, 511, 511])
+        torch.testing.assert_close(sorted_ids, expected_ids)
+        output = combine_tokens(grouped * sorted_ids[:, None], order, scores)
+        torch.testing.assert_close(output, x * (ids * scores).sum(1, keepdim=True))
 
     def test_routed_experts_round_before_squaring(self):
         x = torch.linspace(-20, 20, 128).bfloat16()
