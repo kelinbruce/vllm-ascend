@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
+from vllm.model_executor.layers.mamba.mamba_utils import get_temporal_copy_spec
 from vllm.model_executor.models.utils import AutoWeightsLoader, make_layers, maybe_prefix
 from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type: ignore[import-not-found]
 
@@ -134,7 +135,21 @@ class NanoModel(upstream.Model):
         )
 
 
-class AscendMistral5NanoForCausalLM(upstream.ForCausalLM):
+class _NanoStateCopy:
+    @classmethod
+    def get_mamba_state_copy_func(cls):
+        # NanoGDP stores one complete convolution history and recurrent
+        # state per candidate slot. Across a prefix boundary both must
+        # come from slot accepted - 1. The generic convolution copy would
+        # instead shift columns within slot zero, corrupting the history.
+        return get_temporal_copy_spec, get_temporal_copy_spec
+
+
+class AscendMistral5NanoForConditionalGeneration(_NanoStateCopy, upstream.ForConditionalGeneration):
+    """Expose the same prefix-state layout to the Pixtral wrapper and text runner."""
+
+
+class AscendMistral5NanoForCausalLM(_NanoStateCopy, upstream.ForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
         nn.Module.__init__(self)
         self.config = config = vllm_config.model_config.hf_text_config

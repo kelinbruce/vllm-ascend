@@ -191,6 +191,47 @@ class TestMistral5Nano(unittest.TestCase):
         self.assertFalse(hasattr(model.hf_config, "quantization_config"))
         self.assertFalse(hasattr(text, "quantization_config"))
 
+    def test_nano_prefix_copy_uses_matching_accepted_slots(self):
+        from vllm.model_executor.layers.mamba.mamba_utils import get_temporal_copy_spec
+
+        model = self._import_nano("model")
+        pages = [4, 2, 6, 5, 1, 3]
+        for cls in (model.AscendMistral5NanoForConditionalGeneration, model.AscendMistral5NanoForCausalLM):
+            # Check the same dispatch path used by V2. The widened conv buffer
+            # is a snapshot, not a moving window within the first block.
+            copies = cls.get_mamba_state_copy_funcs({"gdn"})["gdn"]
+            self.assertEqual(copies, (get_temporal_copy_spec, get_temporal_copy_spec))
+            for accepted in range(1, 5):
+                for copy_state, shape, dtype in (
+                    (copies[0], (6, 12), torch.bfloat16),
+                    (copies[1], (2, 4, 8), torch.float32),
+                ):
+                    pool = torch.zeros(7, 120, dtype=dtype)
+                    slots = pool[:, : torch.Size(shape).numel()].view(7, *shape)
+                    spec = copy_state(slots, pages, 1, accepted)
+                    expected = slots[pages[accepted]]
+                    self.assertEqual(spec.start_addr, expected.data_ptr())
+                    self.assertEqual(spec.num_elements, expected.numel())
+
+    def test_nano_prefix_cache_with_three_draft_tokens(self):
+        draft = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="mistral_large5_mtp"))
+        cfg = SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=False),
+            compilation_config=CompilationConfig(
+                mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
+            ),
+            cache_config=CacheConfig(enable_prefix_caching=True),
+            parallel_config=ParallelConfig(tensor_parallel_size=4, distributed_executor_backend="mp"),
+            speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=3, draft_model_config=draft),
+        )
+        Mistral5NanoConfig.verify_and_update_config(cfg)
+        self.assertTrue(cfg.cache_config.enable_prefix_caching)
+        self.assertEqual(cfg.cache_config.mamba_ssm_cache_dtype, "float32")
+        self.assertEqual(cfg.compilation_config.cudagraph_mode, CUDAGraphMode.FULL_DECODE_ONLY)
+        cfg.cache_config.mamba_ssm_cache_dtype = "bfloat16"
+        with self.assertRaisesRegex(ValueError, "FP32 recurrent state"):
+            Mistral5NanoConfig.verify_and_update_config(cfg)
+
     def test_nano_decode_graph_is_opt_in(self):
         config = SimpleNamespace(
             model_config=SimpleNamespace(enforce_eager=True),
