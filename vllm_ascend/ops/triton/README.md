@@ -140,6 +140,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [kda/cumsum.py](kda/cumsum.py) | KDA computation |
 | [kda/fused_recurrent_kda.py](kda/fused_recurrent_kda.py) | KDA computation |
 | [kda/gate.py](kda/gate.py) | KDA computation |
+| [kda/gdp.py](kda/gdp.py) | Mistral 5 Nano GDP verification snapshots on A2. [Operator documentation](docs/gdp.md) |
 | [kda/kda.py](kda/kda.py) | KDA computation |
 | [kda/l2norm.py](kda/l2norm.py) | KDA computation |
 | [kda/output_writeback.py](kda/output_writeback.py) | KDA computation |

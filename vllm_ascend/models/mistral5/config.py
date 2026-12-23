@@ -3,7 +3,10 @@ import torch
 from vllm.config import CompilationMode, CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
-NANO_ARCHITECTURES = tuple(f"Mistral5For{task}" for task in ("CausalLM", "ConditionalGeneration"))
+NANO_FAMILIES = ("Mistral5", "MistralLarge5")
+NANO_ARCHITECTURES = tuple(
+    f"{family}For{task}" for family in NANO_FAMILIES for task in ("CausalLM", "ConditionalGeneration")
+)
 
 
 class Mistral5NanoConfig(VerifyAndUpdateConfig):
@@ -20,10 +23,10 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         if model_config.quantization or model_config.quantization_config:
             raise ValueError("Nano loads the original MXFP4 experts into BF16. Omit --quantization.")
         quant = model_config.model_arch_config.quantization_config
-        if quant and quant.get("quant_method") != "mistral5":
+        if quant and quant.get("quant_method") not in ("mistral5", "mistral_large5"):
             raise ValueError("Nano requires the original Mistral 5 MXFP4 checkpoint")
 
-        if config.index_topk != 2048 or model_config.max_model_len > 1_048_576:
+        if getattr(config, "index_topk", None) != 2048 or model_config.max_model_len > 1_048_576:
             raise ValueError("Nano MQA requires --max-model-len 1048576 or less (prompt plus output)")
         if model_config.max_model_len > config.index_topk and (
             config.index_n_heads,
@@ -47,8 +50,15 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config):
         cache = vllm_config.cache_config
         parallel = vllm_config.parallel_config
-        if cache.enable_prefix_caching or vllm_config.speculative_config:
-            raise ValueError("Nano requires --no-enable-prefix-caching and speculation disabled")
+        spec = vllm_config.speculative_config
+        if spec is not None:
+            if spec.method != "mtp" or spec.num_speculative_tokens not in (1, 2, 3):
+                raise ValueError("Nano supports sequential MTP with 1 to 3 draft tokens")
+            if getattr(cache, "use_replayssm", False):
+                raise ValueError("Nano MTP needs a separate GDP state for each candidate and cannot use ReplaySSM")
+            draft = getattr(spec.draft_model_config, "hf_text_config", None)
+            if getattr(draft, "model_type", None) not in ("mistral_large5_mtp", "mistral5_mtp"):
+                raise ValueError("Nano requires the checkpoint's own MTP head")
         if (
             cache.cache_dtype not in ("auto", "bfloat16")
             or cache.mamba_cache_dtype not in ("auto", "bfloat16")
@@ -79,8 +89,9 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
         # vLLM runs the shared hybrid cache hook after this model-specific hook.
 
 
-def register_mistral5_config():
+def register_mistral5_config(family="Mistral5"):
     from vllm.model_executor.models.config import register_model_config
 
-    for architecture in NANO_ARCHITECTURES:
-        register_model_config(architecture, Mistral5NanoConfig)
+    register_model_config(f"{family}MTP", Mistral5NanoConfig)
+    for task in ("CausalLM", "ConditionalGeneration"):
+        register_model_config(f"{family}For{task}", Mistral5NanoConfig)

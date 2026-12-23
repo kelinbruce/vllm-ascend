@@ -436,14 +436,30 @@ def nano_model_config():
     ("device_type", "max_model_len", "nano_topk", "expected"),
     [
         (AscendDeviceType.A5, 2049, 2048, nullcontext()),
+        (AscendDeviceType.A2, 2049, 2048, nullcontext()),
         (AscendDeviceType.A6, 2048, 2048, nullcontext()),
-        (AscendDeviceType.A6, 2049, 2048, pytest.raises(ValueError, match="only on Ascend 950")),
+        (AscendDeviceType.A3, 2049, 2048, pytest.raises(ValueError, match="Sparse Mistral 5")),
+        (AscendDeviceType.A6, 2049, 2048, pytest.raises(ValueError, match="Sparse Mistral 5")),
         (AscendDeviceType.A5, 2049, None, pytest.raises(ValueError, match="requires nano_topk")),
     ],
 )
 def test_validate_model_config_nano_sparse_hardware(nano_model_config, device_type, max_model_len, nano_topk, expected):
     nano_model_config.max_model_len, nano_model_config.hf_text_config.nano_topk = max_model_len, nano_topk
-    with patch("vllm_ascend.device.device_config.get_ascend_device_type", return_value=device_type), expected:
+    with (
+        patch.object(platform, "get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
+        expected,
+    ):
+        platform._validate_model_config(nano_model_config)
+
+
+def test_validate_legacy_nano_sparse_hardware(nano_model_config):
+    nano_model_config.architecture = "MistralLarge5ForConditionalGeneration"
+    nano_model_config.hf_text_config = SimpleNamespace(model_type="mistral_large5", nano_topk=2048)
+    nano_model_config.max_model_len = 2049
+    with patch.object(platform, "get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A3)):
+        with pytest.raises(ValueError, match="Sparse Mistral 5"):
+            platform._validate_model_config(nano_model_config)
+        nano_model_config.architecture = "OtherForConditionalGeneration"
         platform._validate_model_config(nano_model_config)
 
 

@@ -8,15 +8,17 @@ import torch
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
+from vllm.model_executor.layers.mamba.mamba_utils import get_temporal_copy_spec
 from vllm.model_executor.models.utils import AutoWeightsLoader, make_layers, maybe_prefix
 from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type: ignore[import-not-found]
-from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignore[import-not-found]
-from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
 
+from . import upstream
 from .attention import NanoGDP, NanoMQA
 from .moe import NanoExperts, NanoFFN
 from .ops import copy_expert_shard, dequantize_expert_shard
 from .sparse import validate_sparse_operators
+from .upstream import model as mistral5
+from .upstream import moe
 
 _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
 
@@ -24,10 +26,12 @@ _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
 class NanoMoE(moe.MistralLatentMoE):
     """Use the upstream shortcut and forward with TP-only grouped experts."""
 
-    def __init__(self, config, prefix):
+    def __init__(self, config, prefix, *, wide_residual=True):
         nn.Module.__init__(self)
         hidden, latent = config.hidden_size, config.moe_latent_size
-        self.shortcut_wide_residual = mistral5.WideResidualReadout(config.num_residual_streams)
+        self.shortcut_wide_residual = (
+            mistral5.WideResidualReadout(config.num_residual_streams) if wide_residual else None
+        )
         self.shortcut_norm = mistral5.RMSNorm(hidden, eps=config.rms_norm_eps)
         self.gate = moe.GateLinear(
             hidden, config.n_routed_experts, out_dtype=torch.float32, force_fp32_compute=True, prefix=f"{prefix}.gate"
@@ -64,7 +68,7 @@ class NanoMoE(moe.MistralLatentMoE):
         )
 
 
-class NanoBlock(mistral5.Mistral5DecoderLayer):
+class NanoBlock(upstream.DecoderLayer):
     def __init__(self, vllm_config, spec, prefix, layer_idx, sparse):
         nn.Module.__init__(self)
         self.layer_idx = layer_idx
@@ -95,7 +99,7 @@ class NanoBlock(mistral5.Mistral5DecoderLayer):
                 )
 
 
-class NanoModel(mistral5.Mistral5Model):
+class NanoModel(upstream.Model):
     """Construct local layers without changing any vLLM module globals."""
 
     def __init__(self, vllm_config, prefix):
@@ -104,7 +108,7 @@ class NanoModel(mistral5.Mistral5Model):
         self.config = config = vllm_config.model_config.hf_text_config
         spec_config = copy(config)
         spec_config.index_topk = config.nano_topk
-        self.layer_specs = mistral5.get_mistral5_layer_specs(spec_config)
+        self.layer_specs = upstream.get_layer_specs(spec_config)
         self.sparse = vllm_config.model_config.max_model_len > config.nano_topk
         if self.sparse:
             validate_sparse_operators()
@@ -131,7 +135,21 @@ class NanoModel(mistral5.Mistral5Model):
         )
 
 
-class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
+class _NanoStateCopy:
+    @classmethod
+    def get_mamba_state_copy_func(cls):
+        # NanoGDP stores one complete convolution history and recurrent
+        # state per candidate slot. Across a prefix boundary both must
+        # come from slot accepted - 1. The generic convolution copy would
+        # instead shift columns within slot zero, corrupting the history.
+        return get_temporal_copy_spec, get_temporal_copy_spec
+
+
+class AscendMistral5NanoForConditionalGeneration(_NanoStateCopy, upstream.ForConditionalGeneration):
+    """Expose the same prefix-state layout to the Pixtral wrapper and text runner."""
+
+
+class AscendMistral5NanoForCausalLM(_NanoStateCopy, upstream.ForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
         nn.Module.__init__(self)
         self.config = config = vllm_config.model_config.hf_text_config
@@ -165,87 +183,84 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
     @torch.no_grad()
     def load_weights(self, weights):
         blocks = blocks_of_sublayers(self.config.hybrid_layer_pattern)
-        rank = get_tensor_model_parallel_rank()
-        tp_size = get_tensor_model_parallel_world_size()
-        loaded_experts = set()
-        pending: dict[tuple[str, int], tuple[str, torch.Tensor | torch.Size]] = {}
-        pending_bytes = 0
-        params = dict(self.named_parameters())
+        return load_nano_weights(self, weights, lambda name: upstream.map_weight_name(name, blocks), self.model.sparse)
 
-        def text_weights():
-            nonlocal pending_bytes
-            seen = set()
-            for raw_name, tensor in weights:
-                name = mistral5.map_mistral5_weight_name(raw_name, blocks)
-                if (
-                    name is None
-                    or (".indexer." in name and not self.model.sparse)
-                    or name.endswith((".qscale_weight", ".qscale_act"))
-                ):
-                    continue
-                if ".experts." not in name:
-                    if name in seen:
-                        raise ValueError(f"Duplicate Nano text weight {raw_name}")
-                    seen.add(name)
-                    if tensor.dtype not in (torch.bfloat16, torch.float32):
-                        raise ValueError(f"Expected BF16 or FP32 text weight for {raw_name}, got {tensor.dtype}")
-                    yield name, tensor
-                    continue
 
-                prefix, suffix = name.split(".experts.")
-                expert, projection, leaf = suffix.split(".")
-                destination = f"{prefix}.experts.{projection}"
-                index = int(expert)
-                if not 0 <= index < self.num_routed_experts:
-                    raise ValueError(f"Invalid expert index in {raw_name}")
-                key = (destination, index)
-                previous = pending.get(key)
-                if (
-                    key in loaded_experts
-                    or leaf not in ("weight", "weight_scale")
-                    or (previous and previous[0] == leaf)
-                ):
-                    raise ValueError(f"Unexpected or duplicate expert tensor {raw_name}")
-                shard = copy_expert_shard(tensor, projection, rank, tp_size)
-                target = params[destination][index]
-                rows, packed_cols = shard.shape
-                expanded_cols = packed_cols * (2 if leaf == "weight" else 32)
-                if target.shape != (expanded_cols, rows):
-                    raise ValueError(f"Unexpected {leaf} shape for {raw_name}: {shard.shape}")
+@torch.no_grad()
+def load_nano_weights(module, weights, map_name, sparse, shared=()):
+    """Load the text stack or the MTP head, including sharded MXFP4 expert pairs."""
+    rank = get_tensor_model_parallel_rank()
+    tp_size = get_tensor_model_parallel_world_size()
+    loaded_experts = set()
+    pending: dict[tuple[str, int], tuple[str, torch.Tensor | torch.Size]] = {}
+    pending_bytes = 0
+    params = dict(module.named_parameters())
 
-                if previous is None:
-                    if pending_bytes + shard.nbytes <= _MAX_PENDING_EXPERT_BYTES:
-                        pending[key] = (leaf, shard)
-                        pending_bytes += shard.nbytes
-                    else:
-                        # The final BF16 parameter already owns storage for this
-                        # projection. BF16 represents every packed byte exactly.
-                        target.view(-1)[: shard.numel()].copy_(shard.view(-1))
-                        pending[key] = (leaf, shard.shape)
-                    continue
+    def text_weights():
+        nonlocal pending_bytes
+        seen = set()
+        for raw_name, tensor in weights:
+            name = map_name(raw_name)
+            if name is None or (".indexer." in name and not sparse) or name.endswith((".qscale_weight", ".qscale_act")):
+                continue
+            if ".experts." not in name:
+                if name in seen:
+                    raise ValueError(f"Duplicate Nano text weight {raw_name}")
+                seen.add(name)
+                if tensor.dtype not in (torch.bfloat16, torch.float32):
+                    raise ValueError(f"Expected BF16 or FP32 text weight for {raw_name}, got {tensor.dtype}")
+                yield name, tensor
+                continue
 
-                _, other = pending.pop(key)
-                if isinstance(other, torch.Size):
-                    other = target.view(-1)[: other.numel()].to(device="cpu", dtype=torch.uint8).view(other)
+            prefix, suffix = name.split(".experts.")
+            expert, projection, leaf = suffix.split(".")
+            destination = f"{prefix}.experts.{projection}"
+            index = int(expert)
+            if not 0 <= index < module.num_routed_experts:
+                raise ValueError(f"Invalid expert index in {raw_name}")
+            key = (destination, index)
+            previous = pending.get(key)
+            if key in loaded_experts or leaf not in ("weight", "weight_scale") or (previous and previous[0] == leaf):
+                raise ValueError(f"Unexpected or duplicate expert tensor {raw_name}")
+            shard = copy_expert_shard(tensor, projection, rank, tp_size)
+            target = params[destination][index]
+            rows, packed_cols = shard.shape
+            expanded_cols = packed_cols * (2 if leaf == "weight" else 32)
+            if target.shape != (expanded_cols, rows):
+                raise ValueError(f"Unexpected {leaf} shape for {raw_name}: {shard.shape}")
+
+            if previous is None:
+                if pending_bytes + shard.nbytes <= _MAX_PENDING_EXPERT_BYTES:
+                    pending[key] = (leaf, shard)
+                    pending_bytes += shard.nbytes
                 else:
-                    pending_bytes -= other.nbytes
-                weight, scale = (shard, other) if leaf == "weight" else (other, shard)
-                target.copy_(dequantize_expert_shard(weight, scale))
-                loaded_experts.add(key)
+                    # The final BF16 parameter already owns storage for this
+                    # projection. BF16 represents every packed byte exactly.
+                    target.view(-1)[: shard.numel()].copy_(shard.view(-1))
+                    pending[key] = (leaf, shard.shape)
+                continue
 
-        loaded = AutoWeightsLoader(self).load_weights(text_weights(), mapper=self._packed_weights_mapper())
-        expected = self.num_moe_layers * self.num_routed_experts * 2
-        if pending or len(loaded_experts) != expected:
-            raise ValueError(
-                f"Incomplete Nano expert checkpoint: loaded {len(loaded_experts)} of {expected} projections"
-            )
-        loaded.update(name for name, _ in loaded_experts)
-        # Pixtral consumes the inner loader's result, so the outer default loader
-        # cannot detect missing parameters or a partially filled QKV/conv stack.
-        missing = params.keys() - loaded
-        for name, module in self.named_modules():
-            if isinstance(module, StackedColumnParallelLinear):
-                missing.update(f"{name}.{shard}" for shard in module.pop_missing_shards())
-        if missing:
-            raise ValueError(f"Incomplete Nano text checkpoint, missing {sorted(missing)[:8]}")
-        return loaded
+            _, other = pending.pop(key)
+            if isinstance(other, torch.Size):
+                other = target.view(-1)[: other.numel()].to(device="cpu", dtype=torch.uint8).view(other)
+            else:
+                pending_bytes -= other.nbytes
+            weight, scale = (shard, other) if leaf == "weight" else (other, shard)
+            target.copy_(dequantize_expert_shard(weight, scale))
+            loaded_experts.add(key)
+
+    loaded = AutoWeightsLoader(module).load_weights(text_weights(), mapper=module._packed_weights_mapper())
+    expected = module.num_moe_layers * module.num_routed_experts * 2
+    if pending or len(loaded_experts) != expected:
+        raise ValueError(f"Incomplete Nano expert checkpoint: loaded {len(loaded_experts)} of {expected} projections")
+    loaded.update(name for name, _ in loaded_experts)
+    # Pixtral consumes the inner loader's result, so the outer default loader
+    # cannot detect missing parameters or a partially filled QKV/conv stack.
+    loaded.update(shared)
+    missing = params.keys() - loaded
+    for name, part in module.named_modules():
+        if isinstance(part, StackedColumnParallelLinear):
+            missing.update(f"{name}.{shard}" for shard in part.pop_missing_shards())
+    if missing:
+        raise ValueError(f"Incomplete Nano text checkpoint, missing {sorted(missing)[:8]}")
+    return loaded

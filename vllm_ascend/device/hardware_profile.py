@@ -128,6 +128,12 @@ class HardwareCapability(Enum):
     # Enable the FP8/C8 attention KV-cache ABI and matching attention preprocess paths.
     # This is not a general statement that every FP8 operation is supported.
     FP8_ATTENTION = auto()
+    # Nano's packed BF16 KV and index pages with LightningIndexer and SFA.
+    NANO_SPARSE_MQA = auto()
+    # Nano BF16 LI/SFA with per-vector E4M3 rounding emulated in FP32.
+    NANO_SOFTWARE_INDEX_ROUNDING = auto()
+    # Gather and scatter GDP state without materializing strided hybrid pages.
+    NANO_PACKED_GDP_STATE = auto()
     # Fused mapped-Host refill and sparse attention for packed C8 HiSparse decode.
     HISPARSE_C8_OVERLAP = auto()
     CROSS_DP_HBM_ENGRAM = auto()
@@ -473,6 +479,9 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             capabilities=_STANDARD_CAPABILITIES
             | {
                 HardwareCapability.FLASH_ATTN_NPU_3,
+                HardwareCapability.NANO_SPARSE_MQA,
+                HardwareCapability.NANO_SOFTWARE_INDEX_ROUNDING,
+                HardwareCapability.NANO_PACKED_GDP_STATE,
                 HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
                 HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
                 HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
@@ -591,6 +600,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FLA_GDN_RECURRENT_FUSION,
                     HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
                     HardwareCapability.FP8_ATTENTION,
+                    HardwareCapability.NANO_SPARSE_MQA,
                     HardwareCapability.HISPARSE_C8_OVERLAP,
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,
                     HardwareCapability.INDEXER_QUANT_CACHE,

@@ -61,6 +61,9 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A2: _STANDARD_CAPABILITIES
     | {
         HardwareCapability.CANN_MEGAMOE,
+        HardwareCapability.NANO_SPARSE_MQA,
+        HardwareCapability.NANO_SOFTWARE_INDEX_ROUNDING,
+        HardwareCapability.NANO_PACKED_GDP_STATE,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
         HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
@@ -138,6 +141,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.FLA_GDN_RECURRENT_FUSION,
             HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
             HardwareCapability.FP8_ATTENTION,
+            HardwareCapability.NANO_SPARSE_MQA,
             HardwareCapability.HISPARSE_C8_OVERLAP,
             HardwareCapability.INDEXER_QUANT_CACHE,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
